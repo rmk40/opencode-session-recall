@@ -4,6 +4,24 @@ All notable changes to this project are documented here. This project follows
 [Conventional Commits](https://www.conventionalcommits.org/) and
 [Semantic Versioning](https://semver.org/).
 
+## 3.1.2
+
+Upgrading needs no migration, since the store stays at schema 5.
+
+Installing the plugin no longer installs `cross-spawn`. The plugin uses
+`@opencode-ai/sdk` only for its HTTP client on opencode v1, but every SDK
+release pins `cross-spawn` 7.0.6, which has a critical advisory on Windows
+(GHSA-ghv9-86vm-4v8m). The plugin never ran it, since only the SDK's server
+launcher loads it. The SDK's client is now bundled into the plugin, so the
+runtime dependencies are `zod`, `minisearch` and `fastest-levenshtein`. The
+client is MIT-licensed and its notice ships in `dist/THIRD_PARTY_NOTICES.md`.
+
+The `zod` floor is now 4.6.6, the first version without GHSA-mrhx-c7xc-m3w5,
+in which validating oversized constrained collections could exhaust memory.
+
+The package publishes only the type declarations its entry reaches, so
+type-checking against it no longer needs the SDK. It holds 18 files instead of 152.
+
 ## 3.1.1
 
 Upgrading needs no migration, since the store stays at schema 5.
