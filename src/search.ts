@@ -2657,10 +2657,10 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
         .describe(
           'Who wrote it (default "any"): human=typed by a person in a root session, delegated=written by an orchestrating agent (subagent prompts and subtask parts), injected=host/tool-injected or host-ignored user-role content, model=assistant output, title=session title, unknown=parentage could not be resolved. Accepts an array to union buckets. Different question from role, which is transport-level.',
         ),
-      sessionLimit: tool.schema
-        .number()
-        .min(1)
-        .max(limits.maxSessions)
+      sessionLimit: (Number.isFinite(limits.maxSessions)
+        ? tool.schema.number().min(1).max(limits.maxSessions)
+        : tool.schema.number().min(1)
+      )
         .optional()
         .describe("Max sessions to drill (caps drill fan-out)"),
       sessions: tool.schema
