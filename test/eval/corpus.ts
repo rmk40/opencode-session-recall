@@ -78,7 +78,7 @@ export function makeEvalCorpus(now = Date.now()): EvalCorpus {
   const sNoise = session("e-noise", "General refactoring", PROJECT_DIR, now - 5_000);
   const sOther = session("e-other", "Deploy pipeline", OTHER_DIR, now - 40_000);
 
-  // ── Field-report sessions (docs/multikey-debugging-recall-field-report.md) ──
+  // ── Field-report sessions: a workflow found again from a later session ──
   // e-cur: the CURRENT conversation — repeats the historical query's vocabulary
   // because the user just asked for it, but contains no workflow evidence.
   const sCur = session("e-cur", "Multikey auth login debugging", PROJECT_DIR, now - 2_000);
