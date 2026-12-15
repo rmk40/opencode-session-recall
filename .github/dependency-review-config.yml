@@ -1,6 +1,4 @@
-# Policy for dependency-review.yml. allow-licenses and deny-packages follow
-# allowed-licenses.txt and denied-packages.txt in actualyze-ai/oss-workflows
-# and are kept in step with that repository by hand.
+# Policy for dependency-review.yml.
 
 # SPDX license identifiers that dependencies may use. A license expression
 # passes when any OR branch is in this list and every AND term is.
