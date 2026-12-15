@@ -92,7 +92,7 @@ vi.mock("../src/yield.js", async (importOriginal) => {
 });
 
 // The v1 host's opencode clients, which the v1 test fakes.
-vi.mock("@opencode-ai/sdk/v2", () => ({ createOpencodeClient }));
+vi.mock("@opencode-ai/sdk/v2/client", () => ({ createOpencodeClient }));
 
 const reset = (): void => {
   yields.foreground = 0;

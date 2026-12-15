@@ -1,0 +1,19 @@
+# Advisories that `npm audit` reports and scripts/check-audit.mjs accepts,
+# one "<advisory id> <expires YYYY-MM-DD> <reason>" per line. The ID is a
+# GHSA ID, or a numeric npm advisory ID for an advisory without one. A
+# reason must not contain "#", which starts a comment.
+#
+# The expiry is at most 90 days after the day the check runs, and a line
+# fails the check once its date has passed, so every exception is reviewed
+# at least that often: renew it with a new date and a reason that still
+# holds, or remove it. The check fails on any advisory no line lists and
+# warns about lines that no longer match one. CI runs it on every pull
+# request and push, and vuln-scan.yml nightly.
+#
+# allow-ghsas in .github/dependency-review-config.yml must list the same
+# GHSA IDs, and the check fails when the two differ. To add an exception,
+# add its line here and its ID there, then run `node scripts/check-audit.mjs`.
+#
+# An exception is the last resort. `npm audit fix` fixes what the declared
+# ranges allow, and an entry in the `overrides` of package.json forces a
+# fixed version under a dependency that pins a vulnerable one.

@@ -6,14 +6,30 @@
  * own declarations stay assignable to these (the host passes a richer
  * `PluginInput` and `ToolContext`). Vendoring keeps the emitted `.d.ts` free of
  * a package that a v2-only install does not have. One deliberate difference:
- * `ToolDefinition.args` is typed over this package's `zod`, not the copy nested
- * under `@opencode-ai/plugin`, so tests type tools against these types rather
- * than the upstream ones (the two zod versions' types are not mutually
- * assignable). The SDK root types come from `@opencode-ai/sdk`, a runtime
- * dependency of this package.
+ * `ToolDefinition.args` is typed over this package's `zod`, not the `zod`
+ * version `@opencode-ai/plugin` pins, so tests type tools against these types
+ * rather than the upstream ones (two zod versions' types are not mutually
+ * assignable).
+ *
+ * The hooks receive values typed in `@opencode-ai/sdk`, a dev dependency whose
+ * client the build bundles. The types below stand in for them with only the
+ * members `src/` reads. Each is a supertype of its SDK type, so the host's
+ * values stay assignable (test/host-v1-types.test.ts checks this), and the
+ * published declarations need no SDK.
  */
-import type { Config as SdkConfig, Event, Model, Part, UserMessage } from "@opencode-ai/sdk";
 import type { z } from "zod";
+
+/** A bus event. The `event` hook hands it to the v2-vintage event mapper. */
+export type Event = { type: string };
+
+/** A message part. `chat.message` reads the parts and appends one. */
+export type Part = { id: string; sessionID: string; messageID: string; type: string };
+
+/** The user message `chat.message` receives. Only its id is read. */
+export type UserMessage = { id: string };
+
+/** The model `experimental.chat.system.transform` receives. It is not read. */
+export type Model = { id: string; providerID: string };
 
 type AskInput = {
   permission: string;
@@ -67,10 +83,9 @@ export type PluginInput = {
 
 export type PluginOptions = Record<string, unknown>;
 
-/** The host config object the `config` hook may mutate. */
-export type Config = Omit<SdkConfig, "plugin"> & {
-  plugin?: Array<string | [string, PluginOptions]>;
-};
+/** The host config object the `config` hook mutates: it adds the recall tools
+ *  to `experimental.primary_tools`. */
+export type Config = { experimental?: { primary_tools?: string[] } };
 
 /** The hooks this plugin registers. */
 export interface Hooks {

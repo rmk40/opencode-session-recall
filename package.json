@@ -28,8 +28,8 @@
     "test": "vitest run",
     "test:typecheck": "tsc -p tsconfig.test.json --noEmit",
     "typecheck": "tsc --noEmit",
-    "compile": "tsup --entry.opencode-session-recall=src/opencode-session-recall.ts --entry.distill-worker=src/distill-worker.ts --format esm --external bun:sqlite --clean && tsc --emitDeclarationOnly --outDir dist",
-    "build:test-worker": "tsup --entry.stall-worker=test/stall-worker.ts --entry.bundle-scenario=test/compiled/bundle-scenario.ts --format esm --external bun:sqlite --clean -d test-dist",
+    "compile": "tsup --entry.opencode-session-recall=src/opencode-session-recall.ts --entry.distill-worker=src/distill-worker.ts --format esm --external bun:sqlite --clean && tsc --emitDeclarationOnly --outDir dist && node scripts/prune-declarations.mjs && cp THIRD_PARTY_NOTICES.md dist/",
+    "build:test-worker": "tsup --entry.stall-worker=test/stall-worker.ts --entry.bundle-scenario=test/compiled/bundle-scenario.ts --entry.v1-scenario=test/compiled/v1-scenario.ts --format esm --external bun:sqlite --clean -d test-dist",
     "test:compiled": "npm run build:test-worker && vitest run -c vitest.compiled.config.ts",
     "check:pack": "node scripts/check-pack.mjs",
     "check": "npm run format:check && npm run lint && npm run test:typecheck && npm run test && npm run typecheck && npm run compile && npm run test:compiled && npm run check:pack",
@@ -74,14 +74,14 @@
     }
   },
   "dependencies": {
-    "@opencode-ai/sdk": "^1.3.2",
     "fastest-levenshtein": "^1.0.16",
     "minisearch": "^7.2.0",
-    "zod": "^4.3.6"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@opencode-ai/plugin": "^1.18.23",
+    "@opencode-ai/sdk": "^1.3.2",
     "@opencode/plugin": "2.0.18",
     "@types/node": "^25.6.0",
     "eslint": "^10.2.0",
@@ -90,6 +90,21 @@
     "tsup": "^8.5.1",
     "typescript": "^6.0.2",
     "typescript-eslint": "^8.58.1",
-    "vitest": "^4.1.5"
+    "vitest": "^4.1.5",
+    "yaml": "2.9.1"
+  },
+  "overrides": {
+    "cross-spawn@<7.1.1": "^7.1.1",
+    "esbuild@<0.28.1": "^0.28.1",
+    "@opencode-ai/plugin": {
+      "effect@<4.0.0-beta.103": "4.0.0-rc.112",
+      "zod@<4.6.6": "$zod"
+    },
+    "@opencode/plugin": {
+      "glob@<14.0.6": "^14.0.6",
+      "minimatch@<11.0.8": "^11.0.8",
+      "tar@<8.0.2": "^8.0.2",
+      "zod@<4.6.6": "$zod"
+    }
   }
 }

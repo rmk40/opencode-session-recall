@@ -3321,7 +3321,7 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
         const relevanceBySession = new Map<string, DirectoryRelevance>();
         const searchedMeta = new Map<string, { id: string; title: string; directory: string }>();
         let drillTargets: DrillTarget[] = [];
-        let deepSet = new Set<string>();
+        let deepSet: Set<string>;
         let ftsBySession: Map<string, FtsHit[]> | undefined;
         let sessionsEligible = 0;
         let shortlistIDs: string[] = [];

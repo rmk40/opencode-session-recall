@@ -1,0 +1,87 @@
+name: Vulnerability scan
+
+# Audits the locked dependency tree, verifies the registry signatures and
+# attestations of the installed packages, and checks the npm provenance of
+# every published version.
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  scan:
+    name: vulnerability scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      # npm audit signatures verifies the installed tree, and the audit check
+      # reads the dependency review config with the yaml package. Nothing
+      # here builds, so lifecycle scripts are skipped.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Audit the full dependency tree
+        run: node scripts/check-audit.mjs
+
+      - name: Verify registry signatures and attestations
+        if: ${{ !cancelled() }}
+        run: npm audit signatures
+
+      - name: Check provenance of published versions
+        if: ${{ !cancelled() }}
+        run: node scripts/check-provenance.mjs "$(node -p 'require("./package.json").name')"
+
+  report:
+    name: report
+    needs: scan
+    if: ${{ failure() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Open or update the vuln-scan issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          failed="$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "failure")
+              | "- " + .name + ([.steps[]? | select(.conclusion == "failure") | .name]
+                | if length > 0 then ": " + join(", ") else "" end)')"
+          body="$(printf 'The scheduled vulnerability scan failed: %s\n\nFailed jobs:\n%s\n' "$RUN_URL" "${failed:-- (none listed; see the run)}")"
+          scripts/report-failure.sh vuln-scan "Vulnerability scan failing" "$body"

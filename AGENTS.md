@@ -116,8 +116,20 @@ import `bun:*` or `node:*` directly.
   distiller's worker thread), which share tsup's split chunks. The worker is
   started from `new URL("./distill-worker.js", import.meta.url)`, so it resolves
   beside whichever `dist/` file the controller's code landed in, in every install
-  layout, the `server.js` shim included. `npm run check:pack` fails when
-  `npm pack` would publish anything outside `dist/` or test-only worker code.
+  layout, the `server.js` shim included. `@opencode-ai/sdk` is a dev
+  dependency, so tsup bundles its client into the v1 history adapter's chunk.
+  The published declarations must not need it either. The default export's
+  type in `src/opencode-session-recall.ts` is spelled out from the vendored host
+  types alone, which import nothing but `zod`. `tsc` emits a declaration for
+  every module. `scripts/prune-declarations.mjs` then removes each one the
+  types entry does not reach. `compile` also copies
+  `THIRD_PARTY_NOTICES.md`, which carries the SDK's license, into `dist/`.
+  `npm run check:pack` fails when `npm pack` would publish anything outside
+  `dist/` or test-only worker code. It also fails when the types entry or the
+  notices file is missing, when a `dist/` script or declaration imports
+  `@opencode-ai/sdk`, or when a `dist/` script contains the name
+  `cross-spawn`. Each of those would bring the SDK, or the `cross-spawn` it
+  pins, back into users' installs or type checks.
 
 ## Live end-to-end testing with tuistory (when unit tests can't reach it)
 
@@ -1459,13 +1471,34 @@ tool's arg handling.
 
 ## Release mechanics
 
-- Tag-driven: pushing a `v*` tag runs `npm run ci`, `npm publish`, and creates a
-  GitHub release. Pushing `main` makes a rolling "Latest Snapshot" prerelease.
+- Pushing a `v*` tag runs `release.yml`, which has two jobs. `verify` fails
+  unless the tag is `v` followed by the `version` in `package.json`. It then
+  runs `npm ci` and `npm run ci` (with the checks under Bun required) and
+  uploads `dist/`. It restores nothing from the Actions cache and holds no
+  publishing rights. `release` holds them (`contents: write` and
+  `id-token: write`) and runs no project code. It downloads the verified
+  `dist/` and publishes it with `npm publish --access public --ignore-scripts`,
+  so no lifecycle script (`prepare`, `prepublishOnly`) runs with those rights.
+  Then it creates the GitHub release. A version already on npm is not
+  published again. A prerelease version (`3.2.0-beta.1`) goes out under the
+  `next` dist-tag.
+- npm publishing goes through trusted publishing (OIDC), with no npm token
+  secret. npm attaches provenance to each version it publishes this way. The
+  npm trusted publisher names `release.yml`, so keep that filename and publish
+  from it. The nightly `vuln-scan.yml` fails on any published version without
+  provenance that `.github/provenance-baseline.txt` does not list. Only 0.2.1,
+  published without provenance, is listed.
 - Release notes come from **`CHANGELOG.md`**: `release.yml` extracts the section
   matching the tag version (`## <version>`) into `--notes-file`. So **add the
-  CHANGELOG section before tagging**, or the release falls back to auto-generated
-  notes. Bump with `npm version <v> --no-git-tag-version`, then a
-  `chore(release): <v>` commit, then the annotated tag.
+  CHANGELOG section before tagging**, or the release falls back to GitHub's
+  generated notes, without their "New Contributors" section. Bump with
+  `npm version <v> --no-git-tag-version`, then a `chore(release): <v>` commit,
+  then the annotated tag.
+- Pushing `main` runs `latest.yml`. A read-only job runs `npm run ci`. Once it
+  passes, a second job, which checks nothing out, moves the rolling "Latest
+  Snapshot" prerelease (the `latest` tag) to the pushed commit. These jobs run
+  one at a time, in the order they start waiting, and one whose commit is no
+  longer the head of `main` leaves the snapshot alone.
 - Pre-commit/pre-push hooks run the full `check` (format, lint, typecheck, test,
   compile), so commits/pushes are slow but verified. Expect the recompile output
   on every commit.

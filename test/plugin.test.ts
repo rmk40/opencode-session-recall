@@ -22,7 +22,7 @@ const createOpencodeClient = vi.hoisted(() => vi.fn((options: unknown) => option
 const sqliteLifecycle = vi.hoisted(() => ({ opens: 0, closes: 0, postCloseCalls: 0 }));
 const defaultStorePathCalls = vi.hoisted(() => ({ count: 0 }));
 
-vi.mock("@opencode-ai/sdk/v2", () => ({ createOpencodeClient }));
+vi.mock("@opencode-ai/sdk/v2/client", () => ({ createOpencodeClient }));
 
 vi.mock("../src/store.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/store.js")>();

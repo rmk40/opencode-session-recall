@@ -2263,7 +2263,7 @@ describe("recall", () => {
         expect(out.ok, group).toBe(true);
         expect(out.coverage?.source?.available, group).toBe(false);
         expect(out.results[0]?.sessionID, group).toBe("s-orch-a");
-        expect(out.results[0]?.partID, group).toMatch(/:card:|:title$/);
+        expect(out.results[0]?.partID, group).toMatch(/(?::card:.*|:title)$/);
       }
     });
   });

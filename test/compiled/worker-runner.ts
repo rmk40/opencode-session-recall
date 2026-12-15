@@ -34,6 +34,9 @@ export const REPO_ROOT = ROOT;
 /** The built scenario that loads the plugin from an entry in a process of
  *  its own (see `bundle-scenario.ts`). */
 export const BUNDLE_SCENARIO = join(ROOT, "test-dist", "bundle-scenario.js");
+/** The built scenario that loads the plugin as a v1 host does and reads a
+ *  page through the bundled SDK client (see `v1-scenario.ts`). */
+export const V1_SCENARIO = join(ROOT, "test-dist", "v1-scenario.js");
 
 /** What the stall entry reads from `workerData.stall`: it holds the thread
  *  inside the `afterTx`-th write transaction it opens (counting from 1, the

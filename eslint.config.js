@@ -10,9 +10,11 @@ import tseslint from "typescript-eslint";
  */
 const boundaries = [
   {
-    // The SDK is a v1-host runtime dependency: only the v1 history adapter may
-    // import its values (clients). Everything else in src/ stays host-neutral
-    // and may use its types only.
+    // The SDK is a dev dependency: tsup bundles its client into the v1 history
+    // adapter's lazily loaded chunk, so only that adapter may import its values
+    // (clients). A value import anywhere else would bundle SDK code into the
+    // core. Everything else in src/ stays host-neutral and may use its types
+    // only.
     pattern: {
       group: ["@opencode-ai/sdk", "@opencode-ai/sdk/*"],
       allowTypeImports: true,

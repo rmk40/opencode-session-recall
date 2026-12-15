@@ -1,0 +1,6 @@
+paths:
+  .github/workflows/latest.yml:
+    ignore:
+      # actionlint 1.7.12 predates the concurrency `queue` property:
+      # https://docs.github.com/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency
+      - 'unexpected key "queue" for "concurrency" section'
