@@ -20,6 +20,13 @@ A limit option set to something other than a finite number, such as a
 non-numeric string or `1e999`, now falls back to its default and logs a warning
 naming the option. Such a value could put the same `null` into a tool schema.
 
+A tool result too large for one response comes back in pieces that a
+continuation resumes. Around emoji, or under a tight size limit, a piece could
+come out a character short or even empty. Each piece is now the longest that
+fits.
+
+On opencode v1 the bundled SDK client is now 1.19.6, up from 1.18.23.
+
 ## 3.1.2
 
 Upgrading needs no migration, since the store stays at schema 5.
