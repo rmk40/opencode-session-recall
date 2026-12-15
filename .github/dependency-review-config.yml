@@ -1,0 +1,55 @@
+# Policy for dependency-review.yml.
+
+# SPDX license identifiers that dependencies may use. A license expression
+# passes when any OR branch is in this list and every AND term is.
+allow-licenses:
+  - MIT
+  - MIT-0
+  - ISC
+  - Apache-2.0
+  - BSD-2-Clause
+  - BSD-3-Clause
+  - 0BSD
+  - CC0-1.0
+  - Unlicense
+  - BlueOak-1.0.0
+  - Python-2.0
+  - Artistic-2.0
+  - Zlib
+  - BSL-1.0
+  - CC-BY-3.0
+  - CC-BY-4.0
+
+# Packages the license check skips, as package URLs without a version,
+# which match every version of the package. lightningcss and its
+# per-platform builds are MPL-2.0. vite requires them under vitest, so they
+# are dev dependencies only, and the build never bundles them into dist.
+allow-dependencies-licenses:
+  - pkg:npm/lightningcss
+  - pkg:npm/lightningcss-android-arm64
+  - pkg:npm/lightningcss-darwin-arm64
+  - pkg:npm/lightningcss-darwin-x64
+  - pkg:npm/lightningcss-freebsd-x64
+  - pkg:npm/lightningcss-linux-arm-gnueabihf
+  - pkg:npm/lightningcss-linux-arm64-gnu
+  - pkg:npm/lightningcss-linux-arm64-musl
+  - pkg:npm/lightningcss-linux-x64-gnu
+  - pkg:npm/lightningcss-linux-x64-musl
+  - pkg:npm/lightningcss-win32-arm64-msvc
+  - pkg:npm/lightningcss-win32-x64-msvc
+
+# Package URLs to block. pkg:npm/name denies every version and
+# pkg:npm/name@1.2.3 denies one. Scoped npm packages encode the scope:
+# pkg:npm/%40scope/name.
+deny-packages: []
+
+# Advisories dependency review accepts. This list must hold exactly the GHSA
+# IDs in .github/audit-exceptions.txt, which records the reason for each, so
+# dependency review accepts the same advisories as the vulnerability scan.
+# scripts/check-audit.mjs fails when the two lists differ. CI runs it on
+# every push and pull request, and the vulnerability scan runs it nightly.
+# The exception file lists no advisory, so the list is empty. To accept one,
+# replace `[]` with one `- GHSA-…` item per line. The action matches IDs
+# exactly, so write them as GitHub does, lowercase after "GHSA". A bare
+# `allow-ghsas:` with no items reads as null, which the action rejects.
+allow-ghsas: []

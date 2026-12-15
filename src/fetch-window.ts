@@ -69,7 +69,7 @@ export async function fetchMessageWindow(
   let reachedEnd = false;
   let loadError: string | undefined;
 
-  do {
+  for (;;) {
     // Clamp the page request to the remaining cap capacity so a non-dividing
     // page size can never retain more than `maxMessages`; the append is also
     // truncated below as a belt-and-suspenders guarantee.
@@ -101,7 +101,7 @@ export async function fetchMessageWindow(
     const idx = collected.findIndex((m) => m.info.id === opts.messageID);
     if (idx !== -1 && collected.length - 1 - idx >= opts.before) break;
     if (collected.length >= opts.maxMessages) break;
-  } while (cursor);
+  }
 
   const chrono = [...collected].sort(compareMessages);
   const centerIndex = chrono.findIndex((m) => m.info.id === opts.messageID);

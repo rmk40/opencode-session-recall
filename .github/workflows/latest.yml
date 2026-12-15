@@ -1,52 +1,111 @@
 name: Latest Snapshot
 
+# Moves the rolling "latest" prerelease to each commit pushed to main that passes the checks.
+# Checks run side by side and are never cancelled. Snapshot jobs run one at a time, in the order
+# they start waiting, and none is cancelled or replaced. Each moves the snapshot only while its
+# commit is still the head of main, so the snapshot ends at the newest commit.
 on:
   push:
-    branches:
-      - main
+    branches: [main]
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
-  latest:
+  # Runs the project's code and its dependencies, so it gets read access only.
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: npm ci
+      - run: npm run ci
+        env:
+          RECALL_REQUIRE_BUN: "1"
+
+  # Holds write access and runs no project code, so it checks nothing out.
+  snapshot:
+    needs: check
     runs-on: ubuntu-latest
     concurrency:
       group: latest-snapshot
-      cancel-in-progress: true
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          node-version: 24
-          cache: npm
-
-      - run: npm ci
-
-      - run: npm run ci
-
-      - name: Delete previous latest release
-        run: |
-          gh release delete latest --cleanup-tag --yes 2>/dev/null || true
-          git push origin :refs/tags/latest 2>/dev/null || true
-          sleep 2
+          egress-policy: audit
+      # A re-run of an older run would move the snapshot back to its older commit, so the snapshot
+      # moves only while this run's commit is still the head of main.
+      - name: Check that the commit is the head of main
+        id: head
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Create latest snapshot release
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          head="$(gh api "repos/$GH_REPO/commits/main" --jq .sha)"
+          if [ "$head" = "$SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=Snapshot left alone::main is at $head, not $SHA, so the snapshot stays where it is."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+      # A tag left behind without its release would hold the new release at the tag's old commit,
+      # since --target applies only to a tag that does not exist yet, so the tag goes too. Either
+      # may already be gone; the last step fails if the tag did not move.
+      - name: Delete the previous snapshot
+        if: steps.head.outputs.current == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete latest --cleanup-tag --yes >/dev/null 2>&1 || true
+          gh api --method DELETE "repos/$GH_REPO/git/refs/tags/latest" >/dev/null 2>&1 || true
+          sleep 2
+      - name: Create the snapshot release
+        if: steps.head.outputs.current == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
         run: |
           gh release create latest \
             --prerelease \
             --latest=false \
-            --target "$COMMIT_SHA" \
+            --target "$SHA" \
             --title "Latest Snapshot" \
             --notes "Rolling pre-release tracking the latest \`main\` commit.
 
-          **Commit:** $COMMIT_SHA
+          **Commit:** $SHA
           **Date:** $(date -u +%Y-%m-%dT%H:%M:%SZ)
 
           This is not a stable release. Use a versioned tag (e.g., \`v0.1.0\`) for production."
+      - name: Check the snapshot's tag
+        if: steps.head.outputs.current == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          COMMIT_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          tagged="$(gh api "repos/$GH_REPO/git/ref/tags/latest" --jq .object.sha)"
+          if [ "$tagged" != "$SHA" ]; then
+            echo "::error title=Snapshot tag not moved::The latest tag points at $tagged, not $SHA."
+            exit 1
+          fi

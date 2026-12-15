@@ -1,0 +1,5 @@
+# Published versions of opencode-session-recall that have no npm
+# provenance, one "<version> <reason>" per line. A reason must not contain
+# "#", which starts a comment. vuln-scan.yml fails on any other published
+# version without provenance.
+0.2.1 published without provenance

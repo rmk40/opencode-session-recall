@@ -1,4 +1,6 @@
-import { createOpencodeClient, type OpencodeClient } from "@opencode-ai/sdk/v2";
+// The client entry, not the package root: the root also loads the SDK's
+// server launcher, which this plugin never uses.
+import { createOpencodeClient, type OpencodeClient } from "@opencode-ai/sdk/v2/client";
 import { errmsg } from "../types.js";
 import type { HistoryMessage, HistorySession } from "./model.js";
 import {

@@ -159,7 +159,7 @@ async function expectCardOnlyAnswers(h: FakeV2Host): Promise<void> {
   expect(recall.ok).toBe(true);
   const results = recall.results as Array<{ sessionID: string; partID: string }>;
   expect(results.map((r) => r.sessionID)).toContain("ses_a");
-  for (const result of results) expect(result.partID).toMatch(/:card:|:title$/);
+  for (const result of results) expect(result.partID).toMatch(/(?::card:.*|:title)$/);
   expect((recall.coverage as { source?: unknown }).source).toMatchObject({ available: false });
   expect(
     (recall.warnings as string[]).some((w) => /Results come from the session cards only/.test(w)),

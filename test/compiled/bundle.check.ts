@@ -20,7 +20,7 @@ import {
   makeV2PartsDb,
   type V2TestDb,
 } from "../v2-db.js";
-import { BUNDLE_SCENARIO, REPO_ROOT } from "./worker-runner.js";
+import { BUNDLE_SCENARIO, REPO_ROOT, V1_SCENARIO } from "./worker-runner.js";
 
 /**
  * The plugin as it ships: the bundled main entry, loaded the way a host
@@ -33,6 +33,11 @@ import { BUNDLE_SCENARIO, REPO_ROOT } from "./worker-runner.js";
  * bundle must find `distill-worker.js` from whichever chunk it lands in and
  * both threads must carry the same `BUILD_ID`; a run passes only when the
  * distiller ran in the worker and a session was distilled into the store.
+ *
+ * The v1 runs load the same entries the way a v1 host does and read one page
+ * of messages through the SDK client the v1 history chunk bundles. A run
+ * passes when the page holds the needle and was read with one request that
+ * carried a limit.
  */
 
 const run = promisify(execFile);
@@ -167,6 +172,39 @@ async function scenario(program: string, entry: string): Promise<Outcome> {
   const line = stdout.trim().split("\n").at(-1) ?? "";
   return JSON.parse(line) as Outcome;
 }
+
+type V1Outcome = { found?: boolean; messageRequests?: string[]; error?: string };
+
+async function v1Scenario(program: string, entry: string): Promise<V1Outcome> {
+  const { stdout } = await run(program, [V1_SCENARIO, entry, NEEDLE, SESSION], {
+    cwd: dir,
+    timeout: 60_000,
+  }).catch((error: { stdout?: string; stderr?: string }) => {
+    throw new Error(`the v1 scenario failed: ${error.stdout ?? ""}${error.stderr ?? ""}`);
+  });
+  const line = stdout.trim().split("\n").at(-1) ?? "";
+  return JSON.parse(line) as V1Outcome;
+}
+
+function expectOneBoundedPage(outcome: V1Outcome): void {
+  expect(outcome).toMatchObject({ found: true });
+  expect(outcome.messageRequests).toHaveLength(1);
+  expect(outcome.messageRequests?.[0]).toMatch(
+    new RegExp(`^GET /session/${SESSION}/message\\?(.*&)?limit=\\d+`),
+  );
+}
+
+describe.each(runtimes)("the bundled plugin on a v1 host under %s", (_name, program) => {
+  it("reads a page through the bundled SDK client, loaded through the repository's server.js", async (context) => {
+    expectOneBoundedPage(
+      await v1Scenario(programOr(program, context), join(REPO_ROOT, "server.js")),
+    );
+  }, 90_000);
+
+  it("reads a page through the bundled SDK client, installed from its packed tarball", async (context) => {
+    expectOneBoundedPage(await v1Scenario(programOr(program, context), installed));
+  }, 90_000);
+});
 
 describe.each(runtimes)("the bundled plugin under %s", (_name, program) => {
   it("runs the distiller in a worker thread and distills a session, loaded through the repository's server.js", async (context) => {

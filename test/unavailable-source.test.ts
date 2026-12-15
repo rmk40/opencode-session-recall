@@ -121,7 +121,7 @@ describe("unavailable history source", () => {
         expect(out.results.length, JSON.stringify(args)).toBeGreaterThan(0);
         // Every result is card-derived: a card field or the session title.
         for (const result of out.results) {
-          expect(result.partID).toMatch(/:card:|:title$/);
+          expect(result.partID).toMatch(/(?::card:.*|:title)$/);
         }
         expect(out.coverage?.source).toEqual({
           kind: "v2-sqlite",

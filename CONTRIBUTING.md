@@ -341,16 +341,28 @@ flowchart LR
 
 ### Dependencies
 
-| Package               | Version | Kind               | Purpose                                                                       |
-| --------------------- | ------- | ------------------ | ----------------------------------------------------------------------------- |
-| `@opencode-ai/sdk`    | ^1.3.2  | runtime (v1 only)  | OpenCode HTTP client, used only by `src/history/v1.ts`; types elsewhere       |
-| `minisearch`          | ^7.2.0  | runtime            | BM25 relevance ranking for smart/fuzzy search                                 |
-| `fastest-levenshtein` | ^1.0.16 | runtime            | Edit-distance for matched-term detection                                      |
-| `zod`                 | ^4.3.6  | runtime            | Schema validation backing the `tool.schema` builder for tool args             |
-| `@opencode-ai/plugin` | >=1.3.4 | optional peer, dev | v1 plugin types; `src/` vendors them, and a test checks the copy against this |
-| `@opencode/plugin`    | 2.0.18  | dev only           | v2 plugin types; `src/` vendors them, and a test checks the copy against this |
+| Package               | Version | Kind               | Purpose                                                                             |
+| --------------------- | ------- | ------------------ | ----------------------------------------------------------------------------------- |
+| `minisearch`          | ^7.2.0  | runtime            | BM25 relevance ranking for smart/fuzzy search                                       |
+| `fastest-levenshtein` | ^1.0.16 | runtime            | Edit-distance for matched-term detection                                            |
+| `zod`                 | ^4.6.6  | runtime            | Schema validation backing the `tool.schema` builder for tool args                   |
+| `@opencode-ai/sdk`    | ^1.3.2  | dev, bundled       | OpenCode HTTP client for `src/history/v1.ts`, bundled into `dist/`; types elsewhere |
+| `@opencode-ai/plugin` | >=1.3.4 | optional peer, dev | v1 plugin types; `src/` vendors them, and a test checks the copy against this       |
+| `@opencode/plugin`    | 2.0.18  | dev only           | v2 plugin types; `src/` vendors them, and a test checks the copy against this       |
 
-Nothing in `src/` imports either plugin package (ESLint enforces it), so a v2-only install needs neither.
+Nothing in `src/` imports either plugin package (ESLint enforces it), so a v2-only install needs neither. The SDK's client is bundled into the lazily loaded v1 history chunk, so installing the plugin installs neither the SDK nor the `cross-spawn` version it pins for its server launcher. `dist/THIRD_PARTY_NOTICES.md`, copied from `THIRD_PARTY_NOTICES.md` by `npm run compile`, carries the SDK's license.
+
+The `overrides` in `package.json` replace vulnerable versions that dev dependencies pin or that their ranges would resolve to. Each key names the vulnerable range (`"tar@<8.0.2"`), so an override stops applying once its parents ask for a fixed version. The `cross-spawn` and `esbuild` overrides cover several parents and apply everywhere. The others are scoped to a plugin package and reach every package installed under it. Because they apply to any resolution, not only to the versions the lockfile holds, a fresh `npm install` without `package-lock.json` gets the same fixed versions.
+
+| Override                                                                | Replaces                                                                                                                                                                       |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cross-spawn@<7.1.1`                                                    | The `cross-spawn` 7.0.6 that `@opencode-ai/sdk` and `@opencode/util` pin                                                                                                       |
+| `esbuild@<0.28.1`                                                       | The `esbuild` 0.27 that `tsup` 8 asks for (`^0.27.0`) and that `vite` accepts, with 0.28                                                                                       |
+| `@opencode-ai/plugin` > `effect@<4.0.0-beta.103`                        | The `effect` beta that `@opencode-ai/plugin` pins, with the `4.0.0-rc.112` that `@opencode/plugin` uses                                                                        |
+| `@opencode-ai/plugin` > `zod@<4.6.6`, `@opencode/plugin` > `zod@<4.6.6` | The `zod` 4.1.8 both plugin packages pin, with this package's `zod` (`$zod`)                                                                                                   |
+| `@opencode/plugin` > `glob@<14.0.6`, `minimatch@<11.0.8`, `tar@<8.0.2`  | The `glob`, `minimatch` and `tar` versions under the `@opencode/*` packages (pinned by `@opencode/util`, or brought in by `rimraf` under `@opencode/ai`), with the next majors |
+
+The plugin packages are installed only for their types, so no test runs their code with the replaced versions. `npm run check` shows whether an override still fits. The type checks cover the plugin packages. The build and the compiled-bundle checks cover `esbuild`.
 
 ### Type hierarchy
 
@@ -490,6 +502,32 @@ All ranking constants are at the top of `bm25.ts`:
 3. Return every result through `writeOutput()` or `writeError()` from `output.ts` and accept a defensively coerced `cursor` argument that takes back the tool's own continuation (see [Tool output](#tool-output))
 4. Register it for both hosts: in `host/v1.ts`, and in `buildToolSet()` in `host/v2-tools.ts`
 5. Add the tool name to the `TOOLS` array in `types.ts`
+
+## CI and security checks
+
+The workflows in `.github/workflows/` run these checks. `ci.yml` and `vuln-scan.yml` can also be started by hand with `workflow_dispatch`.
+
+| Workflow                | Runs on                                 | Checks                                                                                                                                                                                                                                          |
+| ----------------------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ci.yml`                | Pull requests, pushes to `main`, weekly | `npm run ci` with the checks under Bun required (`RECALL_REQUIRE_BUN=1`), `npm audit signatures`, the dependency audit (`node scripts/check-audit.mjs`) and the workflow lint (actionlint and zizmor)                                           |
+| `codeql.yml`            | Pull requests, pushes to `main`, weekly | CodeQL's `security-and-quality` queries (security plus reliability and maintainability) over the JavaScript and TypeScript code and over the workflows                                                                                          |
+| `dependency-review.yml` | Pull requests                           | Every package the pull request adds or changes in `package-lock.json`, against known advisories and the license and package policy in `.github/dependency-review-config.yml`                                                                    |
+| `scorecard.yml`         | Pushes to `main`, weekly                | The OpenSSF Scorecard checks, published to the Scorecard API and to code scanning                                                                                                                                                               |
+| `vuln-scan.yml`         | Nightly                                 | The dependency audit, `npm audit signatures` and the npm provenance of every published version (`node scripts/check-provenance.mjs <package-name>`). A scheduled run that fails opens an issue labeled `vuln-scan`, or comments on the open one |
+
+The dependency audit runs `npm audit` over the whole locked tree, dev dependencies included, and fails on any advisory of any severity that `.github/audit-exceptions.txt` does not list. Run it locally with `node scripts/check-audit.mjs`. `node scripts/check-audit.mjs --sync-only` checks the exception file and the dependency review config without running `npm audit`, so it needs no network.
+
+Dependency review accepts only the licenses in `allow-licenses`. A dependency under another license needs its package URL in `allow-dependencies-licenses`, with a comment that says why it is accepted. Dependency review does not fail on a dependency whose license is missing or recorded as `NOASSERTION`. It only lists such dependencies in the job log, under "We could not detect a license for the following dependencies", so check the license of each one it lists by hand.
+
+### Adding or renewing an audit exception
+
+An exception records an advisory that cannot be fixed yet. Run `npm audit fix` (never with `--force`) first. When a dependency pins a vulnerable version exactly, add an override for the fixed version (see [Dependencies](#dependencies)) and except only what neither fixes.
+
+1. Add a line to `.github/audit-exceptions.txt` in the form `<advisory id> <expires YYYY-MM-DD> <reason>`, under a comment that names the package. Use the GHSA ID as GitHub writes it, lowercase after `GHSA`. The expiry can be at most 90 days after the day the check runs. The reason says which package pulls the advisory in and why it cannot be fixed yet. It cannot contain `#`, which starts a comment.
+2. Add the same GHSA ID to `allow-ghsas` in `.github/dependency-review-config.yml`, so dependency review accepts the advisories the audit accepts.
+3. Run `node scripts/check-audit.mjs`. It fails when the two lists differ.
+
+An exception fails the check once its expiry date has passed. To renew it, confirm that its reason still holds and set a new date, again at most 90 days out. Remove the line and its `allow-ghsas` entry once the update that fixes the advisory lands. The check warns about any line that no longer matches a reported advisory.
 
 ## Commit conventions
 

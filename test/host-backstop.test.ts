@@ -21,7 +21,7 @@ import { fakeV2Host } from "./v2-host.js";
  */
 
 const createOpencodeClient = vi.hoisted(() => vi.fn((options: unknown) => options));
-vi.mock("@opencode-ai/sdk/v2", () => ({ createOpencodeClient }));
+vi.mock("@opencode-ai/sdk/v2/client", () => ({ createOpencodeClient }));
 
 /** What the stubbed `recall_get` returns, or the error it rejects with. */
 const stub = vi.hoisted(() => ({ result: "" as unknown, throws: undefined as Error | undefined }));

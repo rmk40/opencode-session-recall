@@ -1,25 +1,112 @@
 name: CI
 
 on:
-  pull_request:
   push:
-    branches:
-      - main
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# A newer push to a pull request cancels its older run. Every other run gets
+# a group of its own, so a run on main is never cancelled or left pending.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          node-version: 24
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
           cache: npm
-
+      # The compiled-bundle checks load the built plugin under Bun as well as Node.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
       - run: npm ci
-
+      # RECALL_REQUIRE_BUN makes the checks under Bun fail, rather than skip, when Bun is missing.
       - run: npm run ci
+        env:
+          RECALL_REQUIRE_BUN: "1"
+      - name: Verify registry signatures and attestations
+        run: npm audit signatures
+
+  # GitHub's dependency graph reads package-lock.json, so dependency review
+  # checks every package a pull request adds or changes in the locked tree.
+  # It runs on pull requests only and judges only what changed. This job
+  # runs npm audit over the whole locked tree on every pull request and
+  # push, with the exceptions and their sync with allow-ghsas checked too.
+  # A new advisory against an unchanged lockfile fails it as well, as it
+  # fails the nightly vulnerability scan.
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+      # npm audit reads package-lock.json, but the check reads the dependency
+      # review config with the yaml package, so the tree is installed. Nothing
+      # here builds, so lifecycle scripts are skipped.
+      - run: npm ci --ignore-scripts
+      - name: Audit the locked dependency tree
+        run: node scripts/check-audit.mjs
+
+  workflow-lint:
+    name: workflow lint
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: actionlint
+        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12
+        with:
+          args: -color
+
+      # SARIF output reports findings to code scanning but always exits 0,
+      # so a second run with annotations fails the job on any finding.
+      - name: zizmor (code scanning)
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: 1.33.1
+          advanced-security: true
+
+      - name: zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: 1.33.1
+          advanced-security: false
+          annotations: true

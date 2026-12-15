@@ -1,0 +1,83 @@
+version: 2
+# Every entry sets `commit-message`, so a pull request's title follows
+# Conventional Commits (`build(deps): …`, `build(deps-dev): …`,
+# `ci(deps): …`) instead of a prefix Dependabot infers from history. Every
+# entry sets `labels`, which replaces the default ecosystem labels with
+# `dependencies` alone.
+updates:
+  # The package. The opencode group moves the OpenCode packages together,
+  # majors included: the SDK, whose client the build bundles and which
+  # @opencode-ai/plugin pins at its own version, and the two plugin packages
+  # whose types src/ vendors and the tests check against. The production and
+  # development groups take the minor and patch updates of every other
+  # dependency of their type, so majors arrive in pull requests of their own.
+  # A dependency goes to the first group it matches. The exclude-patterns are
+  # kept anyway, so no group depends on the order. Security updates arrive
+  # grouped in one pull request.
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    labels:
+      - "dependencies"
+    cooldown:
+      default-days: 7
+    groups:
+      opencode:
+        patterns:
+          - "@opencode/*"
+          - "@opencode-ai/*"
+      production:
+        dependency-type: "production"
+        update-types: ["minor", "patch"]
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "@opencode/*"
+          - "@opencode-ai/*"
+      development:
+        dependency-type: "development"
+        update-types: ["minor", "patch"]
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "@opencode/*"
+          - "@opencode-ai/*"
+      npm-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  # Pin every action to a commit with its version in a comment. Dependabot
+  # moves both, but it reads only `owner/repo@ref` references. These move by
+  # hand: the actionlint image in ci.yml, since Dependabot does not support
+  # `docker://` references, and the tool versions passed as inputs,
+  # zizmor-action's `version` and setup-bun's `bun-version`. A group covers
+  # one update type, so security updates get their own.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+      include: "scope"
+    labels:
+      - "dependencies"
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        applies-to: version-updates
+        patterns:
+          - "*"
+      github-actions-security:
+        applies-to: security-updates
+        patterns:
+          - "*"

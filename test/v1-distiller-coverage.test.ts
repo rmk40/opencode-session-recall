@@ -17,7 +17,7 @@ const emptyClient = vi.hoisted(() => () => ({
   experimental: { session: { list: async () => ({ data: [] }) } },
 }));
 
-vi.mock("@opencode-ai/sdk/v2", () => ({
+vi.mock("@opencode-ai/sdk/v2/client", () => ({
   createOpencodeClient: (options: unknown) => ({ ...(options as object), ...emptyClient() }),
 }));
 
