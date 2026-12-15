@@ -56,6 +56,37 @@ describe("parseBaseline", () => {
     expect([...baseline.keys()]).toEqual(["1.0.1"]);
     expect([...lines]).toEqual([["1.0.1", 3]]);
   });
+
+  // A line ends only at CR, LF or CRLF, so these stay inside one.
+  it("skips a comment past a line or paragraph separator in it", () => {
+    const { baseline, lines, errors } = parseBaseline(
+      "# header\u2028still the header\n1.0.0 published early # see\u2028below\n1.0.1 also early #\u2029x\n",
+    );
+    expect(errors).toEqual([]);
+    expect([...baseline]).toEqual([
+      ["1.0.0", "published early"],
+      ["1.0.1", "also early"],
+    ]);
+    expect([...lines]).toEqual([
+      ["1.0.0", 2],
+      ["1.0.1", 3],
+    ]);
+  });
+
+  it("reads a file with CR line endings, numbering its lines as an editor does", () => {
+    const { baseline, lines, errors } = parseBaseline(
+      "# header\r1.0.0 published early # 2025\r\r1.0.1\r1.0.2 also early\r",
+    );
+    expect(errors).toEqual(['line 4: "1.0.1" needs a reason after the version']);
+    expect([...baseline]).toEqual([
+      ["1.0.0", "published early"],
+      ["1.0.2", "also early"],
+    ]);
+    expect([...lines]).toEqual([
+      ["1.0.0", 2],
+      ["1.0.2", 5],
+    ]);
+  });
 });
 
 describe("hasProvenance", () => {
@@ -375,11 +406,13 @@ describe("check-provenance.mjs CLI", () => {
       ]);
     });
 
-    it("escapes a line break in the error message", () => {
-      const result = run([NAME], { networkError: "connect failed\n::error::injected" });
+    it("puts the error message on one line", () => {
+      const result = run([NAME], {
+        networkError: "connect failed\n::error::injected\u2028\u001b[31mred",
+      });
       expect(result.status).toBe(2);
       expect(annotations(result.stdout)).toEqual([
-        `${COULD_NOT_RUN}GET ${REQUEST_URL} failed: connect failed%0A::error::injected`,
+        `${COULD_NOT_RUN}GET ${REQUEST_URL} failed: connect failed ::error::injected [31mred`,
       ]);
     });
 
