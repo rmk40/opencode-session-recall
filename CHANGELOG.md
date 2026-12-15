@@ -4,6 +4,22 @@ All notable changes to this project are documented here. This project follows
 [Conventional Commits](https://www.conventionalcommits.org/) and
 [Semantic Versioning](https://semver.org/).
 
+## 3.1.3
+
+Upgrading needs no migration, since the store stays at schema 5.
+
+Messages send again in sessions that load the plugin. With zod 4.6 or later the
+`recall` tool's input schema held `"maximum": null` on its `sessionLimit`
+argument. Anthropic and OpenAI reject any request whose tool schema holds that
+value. The bound comes from `maxSessions`, whose default is no limit, and zod 4.6
+writes an unlimited bound as `null` where earlier versions left it out. 3.1.2
+requires zod 4.6.6 or later, so every 3.1.2 install had the problem. Earlier
+versions had it whenever the install resolved zod 4.6.
+
+A limit option set to something other than a finite number, such as a
+non-numeric string or `1e999`, now falls back to its default and logs a warning
+naming the option. Such a value could put the same `null` into a tool schema.
+
 ## 3.1.2
 
 Upgrading needs no migration, since the store stays at schema 5.
