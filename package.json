@@ -90,7 +90,7 @@
     "tsup": "^8.5.1",
     "typescript": "^6.0.2",
     "typescript-eslint": "^8.58.1",
-    "vitest": "^4.1.5",
+    "vitest": "^5.1.2",
     "yaml": "2.9.1"
   },
   "overrides": {
