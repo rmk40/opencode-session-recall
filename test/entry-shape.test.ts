@@ -10,9 +10,9 @@ import { REGISTRY_KEY, registry } from "../src/host/registry.js";
 
 /**
  * Verbatim copy of opencode v2's plugin module schema
- * (`packages/core/src/plugin/module.ts:60-73` at `96f23508be`), the decode the
- * v2 loader runs on every plugin module. Only the `Schema.declare` type
- * parameters are dropped (they name v2-internal types).
+ * (`packages/core/src/plugin/module.ts:81-94` at `9f37636147`, v2.4.6), the
+ * decode the v2 loader runs on every plugin module. Only the `Schema.declare`
+ * type parameters are dropped (they name v2-internal types).
  */
 const Module = Schema.Struct({
   default: Schema.Union([

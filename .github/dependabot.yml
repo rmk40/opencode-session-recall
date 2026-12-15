@@ -27,6 +27,11 @@ updates:
       - "dependencies"
     cooldown:
       default-days: 7
+    # typescript-eslint supports only TypeScript below 6.1, so no newer
+    # TypeScript can install until it catches up. Raise this bound with it.
+    ignore:
+      - dependency-name: "typescript"
+        versions: [">=6.1.0"]
     groups:
       opencode:
         patterns:

@@ -26,8 +26,7 @@ import type { HistoryMessage, HistorySession } from "./model.js";
  * resumes it as `after`.
  */
 export type Listing<T> =
-  | { ok: true; items: T[]; truncated: boolean; nextCursor?: string }
-  | { ok: false; error: string };
+  { ok: true; items: T[]; truncated: boolean; nextCursor?: string } | { ok: false; error: string };
 
 /**
  * A point lookup. `not-found` covers both an explicit not-found error and an

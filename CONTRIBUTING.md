@@ -13,7 +13,7 @@ npm run dev          # run in opencode plugin dev mode
 
 ### Requirements
 
-- Node.js 22.5+ (the tests use `node:sqlite`)
+- Node.js 22.19+, 24.11+ or 26+, the oldest releases every dev dependency supports
 - TypeScript 6+
 - An [OpenCode](https://github.com/opencode-ai/opencode) installation (for live testing)
 
@@ -78,7 +78,7 @@ flowchart TB
     Sync --> DB2
 ```
 
-One package serves both opencode generations. opencode v1 (`@opencode-ai/plugin` 1.3.4+) calls `server()` in `src/host/v1.ts`; opencode v2 (`@opencode/plugin` 2.0.x) calls `setup()` in `src/host/v2.ts`, which stays inert unless a capability probe finds a real v2 context (v1.18 also calls `setup`, with a partial one). Both register the same five tools, plus hooks (see [Invocation hooks](#invocation-hooks)).
+One package serves both opencode generations. opencode v1 (`@opencode-ai/plugin` 1.3.4+) calls `server()` in `src/host/v1.ts`; opencode v2 (`@opencode/plugin` 2.x) calls `setup()` in `src/host/v2.ts`, which stays inert unless a capability probe finds a real v2 context (v1.18 also calls `setup`, with a partial one). Both register the same five tools, plus hooks (see [Invocation hooks](#invocation-hooks)).
 
 The tools, drill, and distiller read opencode history only through the host-neutral `HistorySource` interface (`src/history/source.ts`): session listings and lookups, children, bounded message pages, and single messages. On v1 the implementation is `src/history/v1.ts`, loaded lazily by `src/host/v1.ts`, which calls the OpenCode SDK over the host's in-process transport. Only `src/host/v1.ts` may load it, and only it may import SDK values (both enforced by ESLint). On v2 the plugin API cannot page history, so `src/history/v2.ts` reads opencode's `opencode.db` directly through a read-only handle and projects its rows into the same read model (`src/history/v2-project.ts`). That includes the `session_part` rows opencode 2.4 stores an assistant's content in, merged as part rows by ordinal followed by inline content. A message too large for one read comes back `partial`. `getMessage` with a part ordinal reads the rest. Listings can filter archived sessions and report `truncated`. v2 listings can also page by immutable session id (`order: "id"`, `after`).
 
@@ -348,21 +348,20 @@ flowchart LR
 | `zod`                 | ^4.6.6  | runtime            | Schema validation backing the `tool.schema` builder for tool args                   |
 | `@opencode-ai/sdk`    | ^1.3.2  | dev, bundled       | OpenCode HTTP client for `src/history/v1.ts`, bundled into `dist/`; types elsewhere |
 | `@opencode-ai/plugin` | >=1.3.4 | optional peer, dev | v1 plugin types; `src/` vendors them, and a test checks the copy against this       |
-| `@opencode/plugin`    | 2.0.18  | dev only           | v2 plugin types; `src/` vendors them, and a test checks the copy against this       |
+| `@opencode/plugin`    | 2.4.6   | dev only           | v2 plugin types; `src/` vendors them, and a test checks the copy against this       |
 
 Nothing in `src/` imports either plugin package (ESLint enforces it), so a v2-only install needs neither. The SDK's client is bundled into the lazily loaded v1 history chunk, so installing the plugin installs neither the SDK nor the `cross-spawn` version it pins for its server launcher. `dist/THIRD_PARTY_NOTICES.md`, copied from `THIRD_PARTY_NOTICES.md` by `npm run compile`, carries the SDK's license.
 
-The `overrides` in `package.json` replace vulnerable versions that dev dependencies pin or that their ranges would resolve to. Each key names the vulnerable range (`"tar@<8.0.2"`), so an override stops applying once its parents ask for a fixed version. The `cross-spawn` and `esbuild` overrides cover several parents and apply everywhere. The others are scoped to a plugin package and reach every package installed under it. Because they apply to any resolution, not only to the versions the lockfile holds, a fresh `npm install` without `package-lock.json` gets the same fixed versions.
+The `overrides` in `package.json` replace vulnerable versions that dev dependencies pin or that their ranges would resolve to. Each key names the vulnerable range (`"tar@<8.0.2"`), so an override stops applying once its parents ask for a fixed version. The `cross-spawn` override covers several parents and applies everywhere. The others are scoped to a plugin package and reach every package installed under it. Because they apply to any resolution, not only to the versions the lockfile holds, a fresh `npm install` without `package-lock.json` gets the same fixed versions.
 
-| Override                                                                | Replaces                                                                                                                                                                       |
-| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `cross-spawn@<7.1.1`                                                    | The `cross-spawn` 7.0.6 that `@opencode-ai/sdk` and `@opencode/util` pin                                                                                                       |
-| `esbuild@<0.28.1`                                                       | The `esbuild` 0.27 that `tsup` 8 asks for (`^0.27.0`) and that `vite` accepts, with 0.28                                                                                       |
-| `@opencode-ai/plugin` > `effect@<4.0.0-beta.103`                        | The `effect` beta that `@opencode-ai/plugin` pins, with the `4.0.0-rc.112` that `@opencode/plugin` uses                                                                        |
-| `@opencode-ai/plugin` > `zod@<4.6.6`, `@opencode/plugin` > `zod@<4.6.6` | The `zod` 4.1.8 both plugin packages pin, with this package's `zod` (`$zod`)                                                                                                   |
-| `@opencode/plugin` > `glob@<14.0.6`, `minimatch@<11.0.8`, `tar@<8.0.2`  | The `glob`, `minimatch` and `tar` versions under the `@opencode/*` packages (pinned by `@opencode/util`, or brought in by `rimraf` under `@opencode/ai`), with the next majors |
+| Override                                                               | Replaces                                                                                                                                                                                                          |
+| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cross-spawn@<7.1.1`                                                   | The `cross-spawn` 7.0.6 that `@opencode-ai/sdk` and `@opencode/util` pin                                                                                                                                          |
+| `@opencode-ai/plugin` > `effect@<4.0.0-beta.103`                       | The `effect` beta that `@opencode-ai/plugin` pins, with the `4.1.0` that `@opencode/plugin` uses                                                                                                                  |
+| `@opencode-ai/plugin` > `zod@<4.6.6`                                   | The `zod` 4.1.8 that `@opencode-ai/plugin` pins, with this package's `zod` (`$zod`)                                                                                                                               |
+| `@opencode/plugin` > `glob@<14.0.6`, `minimatch@<11.0.8`, `tar@<8.0.2` | The `glob` 13 and `minimatch` 10 that `@opencode/util` pins and the `glob`, `minimatch` and `tar` ranges of the npm libraries it pins (`@npmcli/arborist`, `pacote` and their dependencies), with the next majors |
 
-The plugin packages are installed only for their types, so no test runs their code with the replaced versions. `npm run check` shows whether an override still fits. The type checks cover the plugin packages. The build and the compiled-bundle checks cover `esbuild`.
+The plugin packages are installed only for their types, so no test runs their code with the replaced versions. `npm run check` shows whether an override still fits. The type checks cover the plugin packages.
 
 ### Type hierarchy
 

@@ -87,7 +87,7 @@ export function fakeVectorWriter(store?: Pick<Store, "writeCardEmbeddings">): Fa
   };
   const drain = async (): Promise<number> => {
     let committed = 0;
-    for (let idle = 0; idle < 3; ) {
+    for (let idle = 0; idle < 3;) {
       const first = pending[0];
       if (!first) {
         idle++;

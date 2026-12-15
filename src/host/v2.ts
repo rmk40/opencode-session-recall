@@ -31,7 +31,7 @@ import {
 } from "./v2-runtime.js";
 
 /**
- * The v2 host entry (`@opencode/plugin` 2.0.x): `setup(ctx)`.
+ * The v2 host entry (`@opencode/plugin` 2.x): `setup(ctx)`.
  *
  * opencode v1.18+ also calls `setup()` on any `{ id, setup }` default export,
  * through its bundled external-plugin layer, with a partial context (no

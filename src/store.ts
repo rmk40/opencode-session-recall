@@ -638,12 +638,7 @@ export type StoreOptions = {
  *    transaction's rollback undoes a partial migration, but unlike a fence
  *    refusal this is a failure path, not a decision made before any write. */
 export type StoreRefusal =
-  | "newer"
-  | "host-mismatch"
-  | "source-mismatch"
-  | "needs-migration"
-  | "needs-rebuild"
-  | "error";
+  "newer" | "host-mismatch" | "source-mismatch" | "needs-migration" | "needs-rebuild" | "error";
 
 /** The refusals the fence decides; `error` is anything that threw instead. */
 type FenceRefusal = Exclude<StoreRefusal, "error">;
@@ -1593,7 +1588,7 @@ export const REPAIR_STATE_PAGE = 500;
  *  U+FFFF). */
 function compareBinary(a: string, b: string): number {
   if (a === b) return 0;
-  for (let i = 0, j = 0; i < a.length && j < b.length; ) {
+  for (let i = 0, j = 0; i < a.length && j < b.length;) {
     const x = a.codePointAt(i)!;
     const y = b.codePointAt(j)!;
     if (x !== y) return x - y;

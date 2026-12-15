@@ -74,7 +74,7 @@ import `bun:*` or `node:*` directly.
 
 - One default export serves both hosts: `{ id, server, setup }` from
   `src/opencode-session-recall.ts`. opencode v1 (`@opencode-ai/plugin` 1.3.4+) reads
-  `id` and calls `server(ctx, options)`. opencode v2 (`@opencode/plugin` 2.0.x)
+  `id` and calls `server(ctx, options)`. opencode v2 (`@opencode/plugin` 2.x)
   decodes `{ id, setup }` and calls `setup(ctx)`. v1.18+ also calls `setup` with a
   partial context, so `setup` first runs a capability probe (`isV2HostContext` in
   `src/host/v2.ts`) and stays inert unless the context has `session.hook`,

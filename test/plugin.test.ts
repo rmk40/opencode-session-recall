@@ -386,7 +386,7 @@ describe("plugin entry", () => {
         );
       // Poll until discovery has finished, rather than sleeping a fixed time.
       let out = await recall();
-      for (const start = Date.now(); out.coverage.cards.indexing?.known !== 2; ) {
+      for (const start = Date.now(); out.coverage.cards.indexing?.known !== 2;) {
         if (Date.now() - start > 10_000) throw new Error("discovery never finished");
         await new Promise((resolve) => setTimeout(resolve, 5));
         out = await recall();
