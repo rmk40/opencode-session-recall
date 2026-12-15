@@ -317,6 +317,16 @@ describe("check-provenance.mjs CLI", () => {
     ]);
   });
 
+  it("writes a version the registry lists without a control character or line separator", () => {
+    const result = run([NAME], {
+      registryBody: { versions: { "1.0.0\u2028\u001b[2Jx": unattested } },
+    });
+    expect(result.status).toBe(1);
+    expect(annotations(result.stdout)).toEqual([
+      "::error title=Missing provenance::pkg-under-test@1.0.0 [2Jx has no provenance attestation",
+    ]);
+  });
+
   it("treats a missing baseline file as an empty one", () => {
     const result = run([NAME], { registryBody: { versions: { "1.0.0": unattested } } });
     expect(result.status).toBe(1);

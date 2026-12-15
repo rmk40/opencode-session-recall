@@ -493,6 +493,16 @@ describe("checkAudit", () => {
       ]);
     });
 
+    it("quotes an invalid line's token without a control character", () => {
+      const result = check({
+        exceptions: `${EXCEPTIONS}CVE\u001b[2J\u0000x ${EXPIRES} reason\n`,
+      });
+      expect(annotations(result.lines, "error")).toEqual([
+        '::error title=Invalid audit exception::.github/audit-exceptions.txt line 3: "CVE [2J x" is not a GHSA ID or a numeric advisory ID; expected <advisory id> <expires YYYY-MM-DD> <reason>',
+      ]);
+      expect(result.lines.filter(hasLineBreaking)).toEqual([]);
+    });
+
     it("leaves the advisory of a line without a reason unexcepted", () => {
       const result = check({ exceptions: `${GLOB} ${EXPIRES}\n` });
       expect(result.exitCode).toBe(EXIT_FINDINGS);
@@ -791,6 +801,30 @@ describe("checkAudit", () => {
       expect(result.lines.filter(hasLineBreaking)).toEqual([]);
     });
 
+    it("leaves lines of npm's error output that hold only spaces or control characters out of the last five it names", () => {
+      const result = check({
+        run: {
+          status: 3,
+          stdout: "",
+          stderr: "one\n\ntwo\n \nthree\n\u001b\u2028\nfour\nfive\n\n\r\nsix\n\n",
+        },
+      });
+      expect(annotations(result.lines, "error")).toEqual([
+        "::error title=Audit could not run::npm audit printed no JSON report (exit status 3: two / three / four / five / six)",
+      ]);
+    });
+
+    // String() throws on this signal, so the error shows it as JSON, which
+    // escapes ESC but leaves U+2028 and the C1 control U+009B as they are.
+    it("writes a run field shown as JSON without a control character or line separator", () => {
+      const signal = { toString: null, name: "SIG\u2028TERM\u001b\u009b" } as unknown as string;
+      const result = check({ run: { status: null, signal, stdout: "", stderr: "" } });
+      expect(annotations(result.lines, "error")).toEqual([
+        '::error title=Audit could not run::npm audit was stopped by signal {"toString":null,"name":"SIG TERM\\u001b "}',
+      ]);
+      expect(result.lines.filter(hasLineBreaking)).toEqual([]);
+    });
+
     it("names the status npm exited with after printing a complete report", () => {
       const result = check({ run: { ...npmAudit({ glob: [glob] }, 2), stderr: "npm error boom" } });
       expect(annotations(result.lines, "error")).toEqual([
@@ -837,8 +871,8 @@ describe("checkAudit", () => {
       ]);
     });
 
-    // String() throws on this value, since neither toString nor valueOf is a
-    // function.
+    // String() throws on this value: its toString is not a function, and the
+    // valueOf it inherits returns the object itself rather than a primitive.
     it("exits 2 and shows as JSON a report version String() cannot convert", () => {
       const result = check({
         run: audited({ auditReportVersion: { toString: false }, vulnerabilities: {} }, 0),

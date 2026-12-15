@@ -130,13 +130,28 @@ function readCommand(line: string) {
   };
 }
 
+/** `text` as a workflow command carries it: CR and LF as they are, and each
+ *  run of other line-breaking characters as one space. */
+function asCommandText(text: string): string {
+  let carried = "";
+  let inRun = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const unit = text.charAt(index);
+    const breaking = unit !== "\r" && unit !== "\n" && isLineBreaking(text.charCodeAt(index));
+    if (breaking && !inRun) carried += " ";
+    if (!breaking) carried += unit;
+    inRun = breaking;
+  }
+  return carried;
+}
+
 describe("command", () => {
   const level = fc.constantFrom("error", "warning", "notice");
 
-  it("writes one line, whatever the title and message hold", () => {
+  it("writes one line without a control character or line or paragraph separator, whatever the title and message hold", () => {
     fc.assert(
       fc.property(level, anyText(), anyText({ maxLength: 80 }), (name, title, message) => {
-        expect(command(name, title, message)).not.toMatch(/[\r\n]/u);
+        expect(hasLineBreaking(command(name, title, message))).toBe(false);
       }),
       { numRuns: 500 },
     );
@@ -145,13 +160,13 @@ describe("command", () => {
   // readCommand leaves out the runner's trimming and its dropping of empty
   // values, so this checks the escaping alone. The runner itself drops an
   // empty title and trims whitespace from the end of one.
-  it("escapes the title and message so that the runner's split and unescaping read back exactly the level, title and message given", () => {
+  it("escapes the title and message so that the runner's split and unescaping read back the level, and the title and message with CR and LF kept and each run of other line-breaking characters as a space", () => {
     fc.assert(
       fc.property(level, anyText(), anyText({ maxLength: 80 }), (name, title, message) => {
         expect(readCommand(command(name, title, message))).toEqual({
           name,
-          properties: { title },
-          data: message,
+          properties: { title: asCommandText(title) },
+          data: asCommandText(message),
         });
       }),
       { numRuns: 500 },

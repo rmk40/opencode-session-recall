@@ -261,12 +261,16 @@ export function compareAllowGhsas(entries, allowed) {
   };
 }
 
+/**
+ * A run's exit status and the last five lines of its error output that hold
+ * more than whitespace and control characters, each on one line.
+ */
 function describeOutput(result) {
   const stderr = toText(result.stderr ?? "")
-    .trim()
     .split(/\r\n|\r|\n/u)
+    .map((line) => flatten(line).trim())
+    .filter((line) => line !== "")
     .slice(-5)
-    .map(flatten)
     .join(" / ");
   const status = `exit status ${toText(result.status)}`;
   return stderr === "" ? status : `${status}: ${stderr}`;
@@ -415,24 +419,40 @@ export function evaluate(advisories, entries) {
   return { findings, excepted, stale, misnamed };
 }
 
-/** Escapes text for the data part of a GitHub Actions workflow command. */
-function escapeData(text) {
-  return toText(text).replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
-}
-
-/** A GitHub Actions workflow command, such as an `::error` annotation, with its title and message escaped. */
-export function command(level, title, message) {
-  return `::${level} title=${escapeData(title).replaceAll(":", "%3A").replaceAll(",", "%2C")}::${escapeData(message)}`;
-}
-
 // eslint-disable-next-line no-control-regex -- the pattern exists to find control characters
 const LINE_BREAKING = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/gu;
 
 /**
- * `value` as String() writes it. String() throws on an object whose toString
- * and valueOf are not functions, which JSON can spell (`{"toString":false}`),
- * so such a value is written as its JSON instead, or named when JSON cannot
- * write it either.
+ * Escapes text for the data part of a GitHub Actions workflow command: `%`,
+ * CR and LF as the runner's `%25`, `%0D` and `%0A`, which it turns back into
+ * those characters, and every run of other control characters and line or
+ * paragraph separators as a space.
+ */
+function escapeData(text) {
+  return toText(text)
+    .replaceAll("%", "%25")
+    .replaceAll("\r", "%0D")
+    .replaceAll("\n", "%0A")
+    .replace(LINE_BREAKING, " ");
+}
+
+/**
+ * A GitHub Actions workflow command, such as an `::error` annotation, with
+ * its title and message escaped (the title's `:` and `,` too). It is one log
+ * line that holds no control character or line or paragraph separator: CR and
+ * LF reach the runner only as `%0D` and `%0A`, and any other such character
+ * as a space.
+ */
+export function command(level, title, message) {
+  return `::${level} title=${escapeData(title).replaceAll(":", "%3A").replaceAll(",", "%2C")}::${escapeData(message)}`;
+}
+
+/**
+ * `value` as String() writes it. String() throws on an object for which
+ * neither toString nor valueOf returns a primitive. JSON can spell one,
+ * `{"toString":false}`, whose toString is not a function and whose
+ * inherited valueOf returns the object itself, so such a value is written as
+ * its JSON instead, or named when JSON cannot write it either.
  */
 function toText(value) {
   try {
