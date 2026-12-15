@@ -96,12 +96,14 @@ function prefix(text: string, n: number): string {
   return text.slice(0, safeCut(text, n));
 }
 
-/** `n`, or `n - 1` when the code unit before `n` is a high surrogate whose
- *  pair the cut would split. */
+/** `n`, or `n - 1` when the cut would split a surrogate pair: the code unit
+ *  before `n` is a high surrogate and the one at `n` a low surrogate. A lone
+ *  surrogate is a code unit of its own, cut on either side. */
 function safeCut(text: string, n: number): number {
   if (n <= 0 || n >= text.length) return Math.max(0, Math.min(n, text.length));
-  const unit = text.charCodeAt(n - 1);
-  return unit >= 0xd800 && unit <= 0xdbff ? n - 1 : n;
+  const high = text.charCodeAt(n - 1);
+  const low = text.charCodeAt(n);
+  return high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff ? n - 1 : n;
 }
 
 // ── Serializer ───────────────────────────────────────────────────────────────
@@ -395,10 +397,11 @@ function cutPart(
 
 /**
  * The largest leading piece of `part` that serializes within `bytes`: its
- * text fields in show order, the first that does not fit cut at the longest
- * prefix that does, with `cutAt` naming the cut. `rest` is where the rest
- * starts, as an offset into the field's whole text (counting from before a
- * `resumedAt` offset). Undefined when no piece holding any content fits.
+ * text fields in show order, the first that does not fit whole cut at the
+ * longest prefix that fits without splitting a surrogate pair, with `cutAt`
+ * naming the cut. `rest` is where the rest starts, as an offset into the
+ * field's whole text (counting from before a `resumedAt` offset). Undefined
+ * when no piece holding any content fits.
  */
 export function fitPart(
   part: PartOutput,
@@ -412,18 +415,26 @@ export function fitPart(
     const text = fieldText(part[field]);
     const start = resumed?.field === field ? resumed.offset : 0;
     const length = start + text.length;
-    // The piece with this field empty, its cut offset at the widest value it
-    // can take, prices everything but the field's own text.
-    const shell = cutPart(part, present, i, "", { field, offset: length, length });
+    // The piece with this field empty and cut where its text starts prices
+    // everything but the text and the digits a later cut adds to the offset.
+    const shell = cutPart(part, present, i, "", { field, offset: start, length });
     const base = bytesWithin(JSON.stringify(shell), bytes);
     if (base === undefined) break;
-    // Longest prefix whose JSON string fits beside the shell (whose empty
-    // string already paid for the quotes).
+    const startDigits = String(start).length;
+    // Longest prefix whose piece fits: its JSON string beside the shell
+    // (whose empty string already paid for the quotes) and its cut offset,
+    // `start` plus the prefix's length. A prefix ending inside a surrogate
+    // pair costs a 6-byte escape, more than the 4 bytes of the whole pair,
+    // so the search prices each length at its safe cut. Over safe cuts the
+    // text and the offset both grow with the cut, and safeCut never
+    // decreases as `mid` grows, so whether a length fits flips once.
     let lo = 0;
     let hi = Math.min(text.length, bytes - base);
     while (lo < hi) {
       const mid = Math.ceil((lo + hi) / 2);
-      const cost = bytesWithin(JSON.stringify(text.slice(0, mid)), bytes - base + 2);
+      const cut = safeCut(text, mid);
+      const room = bytes - base + 2 - (String(start + cut).length - startDigits);
+      const cost = bytesWithin(JSON.stringify(text.slice(0, cut)), room);
       if (cost !== undefined) lo = mid;
       else hi = mid - 1;
     }

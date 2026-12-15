@@ -116,9 +116,12 @@ export function parseExceptions(text, today = utcToday()) {
   const entries = new Map();
   const named = new Map();
   const problems = [];
-  text.split(/\r?\n/u).forEach((raw, index) => {
+  // Lines end at CRLF, LF or a lone CR, as an editor numbers them. A line
+  // or paragraph separator stays inside a line, so the s flag lets a
+  // comment run past one, which `.` does not match otherwise.
+  text.split(/\r\n|\r|\n/u).forEach((raw, index) => {
     const line = index + 1;
-    const content = raw.replace(/#.*$/u, "").trim();
+    const content = raw.replace(/#.*$/su, "").trim();
     if (content === "") return;
     const [id, expires, ...reason] = content.split(/\s+/u);
     const problem = (message) => problems.push({ line, message });
@@ -172,6 +175,7 @@ export function parseExceptions(text, today = utcToday()) {
  */
 export function parseAllowGhsas(text) {
   const problems = [];
+  // Lines as the yaml package counts them: it ends a line only at LF or CRLF.
   const keyIndex = text
     .split(/\r?\n/u)
     .findIndex((raw) => /^(?:allow-ghsas|"allow-ghsas"|'allow-ghsas')\s*:/u.test(raw));
@@ -182,7 +186,7 @@ export function parseAllowGhsas(text) {
   } catch (error) {
     // The yaml package's message names the line and column on its first
     // line, which ends in a colon, and quotes the source on the lines after.
-    const message = error instanceof Error ? error.message : String(error);
+    const message = error instanceof Error ? error.message : toText(error);
     const first = message.split(/\r?\n/u)[0].replace(/:$/u, "");
     problems.push({ message: `is not valid YAML: ${first}` });
     return { ids: [], problems };
@@ -258,8 +262,14 @@ export function compareAllowGhsas(entries, allowed) {
 }
 
 function describeOutput(result) {
-  const stderr = (result.stderr ?? "").trim().split(/\r?\n/u).slice(-5).join(" / ");
-  return stderr === "" ? `exit status ${result.status}` : `exit status ${result.status}: ${stderr}`;
+  const stderr = toText(result.stderr ?? "")
+    .trim()
+    .split(/\r\n|\r|\n/u)
+    .slice(-5)
+    .map(flatten)
+    .join(" / ");
+  const status = `exit status ${toText(result.status)}`;
+  return stderr === "" ? status : `${status}: ${stderr}`;
 }
 
 /**
@@ -275,9 +285,11 @@ function describeOutput(result) {
  * status, or a report that contradicts its exit status.
  */
 export function parseAuditReport(result) {
-  if (result.error) throw new AuditToolError(`npm audit did not run: ${result.error.message}`);
+  if (result.error) {
+    throw new AuditToolError(`npm audit did not run: ${toText(result.error.message)}`);
+  }
   if (result.status === null) {
-    throw new AuditToolError(`npm audit was stopped by signal ${result.signal}`);
+    throw new AuditToolError(`npm audit was stopped by signal ${toText(result.signal)}`);
   }
   let report;
   try {
@@ -405,7 +417,7 @@ export function evaluate(advisories, entries) {
 
 /** Escapes text for the data part of a GitHub Actions workflow command. */
 function escapeData(text) {
-  return String(text).replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+  return toText(text).replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
 }
 
 /** A GitHub Actions workflow command, such as an `::error` annotation, with its title and message escaped. */
@@ -417,13 +429,33 @@ export function command(level, title, message) {
 const LINE_BREAKING = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/gu;
 
 /**
+ * `value` as String() writes it. String() throws on an object whose toString
+ * and valueOf are not functions, which JSON can spell (`{"toString":false}`),
+ * so such a value is written as its JSON instead, or named when JSON cannot
+ * write it either.
+ */
+function toText(value) {
+  try {
+    return String(value);
+  } catch {
+    try {
+      const json = JSON.stringify(value);
+      if (typeof json === "string") return json;
+    } catch {
+      // Named below.
+    }
+    return "a value that cannot be shown as text";
+  }
+}
+
+/**
  * Puts untrusted text, such as an advisory title from the registry, on one
  * log line: every control character, line and paragraph separators
  * included, becomes a space, so the text cannot start a line of its own
  * and with it a workflow command.
  */
 export function flatten(text) {
-  return String(text).replace(LINE_BREAKING, " ");
+  return toText(text).replace(LINE_BREAKING, " ");
 }
 
 /**
@@ -457,7 +489,7 @@ function describeAdvisory(advisory) {
  * image or HTML.
  */
 function cell(text) {
-  return String(text)
+  return toText(text)
     .replace(/[\r\n]+/gu, " ")
     .replace(/[!-/:-@[-`{-~]/gu, "\\$&");
 }

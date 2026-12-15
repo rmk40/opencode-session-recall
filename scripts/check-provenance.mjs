@@ -22,7 +22,7 @@
 // check.
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { command } from "./check-audit.mjs";
+import { command, flatten } from "./check-audit.mjs";
 
 const REGISTRY = "https://registry.npmjs.org";
 /** A package name npm accepts for a new package: lowercase, optionally scoped. */
@@ -34,8 +34,9 @@ const EXIT_TOOL_ERROR = 2;
 /** A check that could not run, as opposed to one that found missing provenance. */
 class ProvenanceToolError extends Error {}
 
+/** A thrown value's message, on one line. */
 function errorMessage(error) {
-  return error instanceof Error ? error.message : String(error);
+  return flatten(error instanceof Error ? error.message : error);
 }
 
 /**
@@ -46,8 +47,11 @@ export function parseBaseline(text) {
   const baseline = new Map();
   const lines = new Map();
   const errors = [];
-  text.split(/\r?\n/u).forEach((raw, index) => {
-    const line = raw.replace(/#.*$/u, "").trim();
+  // Lines end at CRLF, LF or a lone CR, as an editor numbers them. A line
+  // or paragraph separator stays inside a line, so the s flag lets a
+  // comment run past one, which `.` does not match otherwise.
+  text.split(/\r\n|\r|\n/u).forEach((raw, index) => {
+    const line = raw.replace(/#.*$/su, "").trim();
     if (line === "") return;
     const [version, ...reason] = line.split(/\s+/u);
     if (reason.length === 0) {

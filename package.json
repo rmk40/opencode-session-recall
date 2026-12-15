@@ -85,6 +85,7 @@
     "@opencode/plugin": "2.4.6",
     "@types/node": "^26.6.11",
     "eslint": "^10.2.0",
+    "fast-check": "4.11.0",
     "husky": "^9.1.7",
     "prettier": "^3.8.3",
     "tsup": "^9.0.0",

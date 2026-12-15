@@ -19,6 +19,7 @@ import {
   EXIT_CLEAN,
   EXIT_FINDINGS,
   EXIT_TOOL_ERROR,
+  flatten,
   parseAllowGhsas,
   parseExceptions,
   type AuditRun,
@@ -776,6 +777,20 @@ describe("checkAudit", () => {
       );
     });
 
+    it("puts each line of npm's error output on one log line", () => {
+      const result = check({
+        run: {
+          status: 3,
+          stdout: "",
+          stderr: "npm \u001b[31merror\u001b[0m\u2028::error::injected\nnpm error last\n",
+        },
+      });
+      expect(annotations(result.lines, "error")).toEqual([
+        "::error title=Audit could not run::npm audit printed no JSON report (exit status 3: npm  [31merror [0m ::error::injected / npm error last)",
+      ]);
+      expect(result.lines.filter(hasLineBreaking)).toEqual([]);
+    });
+
     it("names the status npm exited with after printing a complete report", () => {
       const result = check({ run: { ...npmAudit({ glob: [glob] }, 2), stderr: "npm error boom" } });
       expect(annotations(result.lines, "error")).toEqual([
@@ -819,6 +834,18 @@ describe("checkAudit", () => {
       const result = check({ run: audited({ actions: [], advisories: {} }, 0) });
       expect(annotations(result.lines, "error")).toEqual([
         "::error title=Audit could not run::unknown npm audit report format (auditReportVersion undefined)",
+      ]);
+    });
+
+    // String() throws on this value, since neither toString nor valueOf is a
+    // function.
+    it("exits 2 and shows as JSON a report version String() cannot convert", () => {
+      const result = check({
+        run: audited({ auditReportVersion: { toString: false }, vulnerabilities: {} }, 0),
+      });
+      expect(result.exitCode).toBe(EXIT_TOOL_ERROR);
+      expect(annotations(result.lines, "error")).toEqual([
+        '::error title=Audit could not run::unknown npm audit report format (auditReportVersion {"toString":false})',
       ]);
     });
 
@@ -981,6 +1008,22 @@ describe("parseExceptions", () => {
     expect([...entries.values()]).toEqual([
       { id: GLOB, line: 4, expires: EXPIRES, reason: "glob pinned upstream" },
       { id: "1101234", line: 5, expires: EXPIRES, reason: "numeric advisory" },
+    ]);
+  });
+
+  it("reads a file with CR line endings, numbering its lines as an editor does", () => {
+    const { entries, problems } = parseExceptions(
+      `# header\r\r${GLOB} ${EXPIRES} glob pinned # see tracker\rCVE-2026-1234 ${EXPIRES} reason\r`,
+    );
+    expect([...entries.values()]).toEqual([
+      { id: GLOB, line: 3, expires: EXPIRES, reason: "glob pinned" },
+    ]);
+    expect(problems).toEqual([
+      {
+        line: 4,
+        message:
+          '"CVE-2026-1234" is not a GHSA ID or a numeric advisory ID; expected <advisory id> <expires YYYY-MM-DD> <reason>',
+      },
     ]);
   });
 
@@ -1249,6 +1292,18 @@ describe("parseAllowGhsas", () => {
       ids: [GLOB],
       problems: [{ message: "allow-ghsas item 2 is a list that contains itself, not a GHSA ID" }],
     });
+  });
+});
+
+describe("flatten", () => {
+  it("writes a value String() cannot convert as its JSON, on one line", () => {
+    expect(flatten({ toString: null, title: "a\u2028b" })).toBe('{"toString":null,"title":"a b"}');
+  });
+
+  it("names a value that neither String() nor JSON can write", () => {
+    const value: Record<string, unknown> = { toString: null };
+    value.self = value;
+    expect(flatten(value)).toBe("a value that cannot be shown as text");
   });
 });
 
