@@ -1,4 +1,4 @@
-import { tool } from "./tool-def.js";
+import { atMost, tool } from "./tool-def.js";
 import type { ToolDefinition, ToolContext } from "./host/opencode-v1-types.js";
 import {
   errmsg,
@@ -266,10 +266,7 @@ export function sessions(
         .string()
         .optional()
         .describe("Only sessions updated before: 2h, 7d, 3w, or a date"),
-      limit: tool.schema
-        .number()
-        .min(1)
-        .max(limits.maxSessionList)
+      limit: atMost(tool.schema.number().min(1), limits.maxSessionList)
         .default(Math.min(20, limits.maxSessionList))
         .describe("Max sessions returned per page"),
       cursor: tool.schema

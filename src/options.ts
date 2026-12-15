@@ -52,6 +52,11 @@ export type RawOptions = {
   summaries?: { enabled?: boolean; model?: string; agent?: string; maxPromptsPerPass?: number };
 } & Partial<Limits>;
 
+/** The keys of {@link Limits} that hold numbers. */
+type NumericLimit = {
+  [K in keyof Limits]-?: Limits[K] extends number ? K : never;
+}[keyof Limits];
+
 export type ResolvedOptions = {
   primary: boolean;
   global: boolean;
@@ -103,34 +108,47 @@ export function parseOptions(raw: unknown): ResolvedOptions {
     }
   }
 
-  const clamp = (val: number | undefined, fallback: number, min = 1) =>
-    Math.max(min, Math.floor(val ?? fallback));
+  // A numeric limit is floored and raised to its minimum. A configured value
+  // that is not a finite number (NaN from a non-numeric string, Infinity from
+  // an overflowing literal such as 1e999) falls back to the default with a
+  // warning, so no limit is NaN and only a default (maxSessions) is Infinity.
+  // Several limits bound the tools' JSON Schemas, where zod writes a
+  // non-finite bound or default as null and providers reject the schema.
+  const limit = (key: NumericLimit, min = 1): number => {
+    const value: unknown = opts[key];
+    const fallback = DEFAULTS[key];
+    const n = Number(value ?? Number.NaN);
+    // Infinity for an unbounded default (maxSessions) is what was asked for.
+    if (value !== undefined && value !== null && !Number.isFinite(n) && n !== fallback) {
+      const shown = typeof value === "string" ? JSON.stringify(value) : String(value);
+      warnings.push(`${key} ${shown} is not a finite number; using the default ${fallback}`);
+    }
+    return Math.max(min, Math.floor(Number.isFinite(n) ? n : fallback));
+  };
 
+  const drillSessions = limit("drillSessions");
   const limits: Limits = {
-    concurrency: clamp(opts.concurrency, DEFAULTS.concurrency),
-    maxSessions: clamp(opts.maxSessions, DEFAULTS.maxSessions),
-    maxResults: clamp(opts.maxResults, DEFAULTS.maxResults),
-    maxSessionList: clamp(opts.maxSessionList, DEFAULTS.maxSessionList),
-    maxMessages: clamp(opts.maxMessages, DEFAULTS.maxMessages),
-    maxWindow: clamp(opts.maxWindow, DEFAULTS.maxWindow),
-    defaultWidth: clamp(opts.defaultWidth, DEFAULTS.defaultWidth, 50),
-    cacheMaxChars: clamp(opts.cacheMaxChars, DEFAULTS.cacheMaxChars),
-    distillConcurrency: clamp(opts.distillConcurrency, DEFAULTS.distillConcurrency),
-    distillDelayMs: Math.max(0, Math.floor(opts.distillDelayMs ?? DEFAULTS.distillDelayMs)),
-    ftsRowsPerSession: clamp(opts.ftsRowsPerSession, DEFAULTS.ftsRowsPerSession),
-    inventoryTokens: clamp(opts.inventoryTokens, DEFAULTS.inventoryTokens),
+    concurrency: limit("concurrency"),
+    maxSessions: limit("maxSessions"),
+    maxResults: limit("maxResults"),
+    maxSessionList: limit("maxSessionList"),
+    maxMessages: limit("maxMessages"),
+    maxWindow: limit("maxWindow"),
+    defaultWidth: limit("defaultWidth", 50),
+    cacheMaxChars: limit("cacheMaxChars"),
+    distillConcurrency: limit("distillConcurrency"),
+    distillDelayMs: limit("distillDelayMs", 0),
+    ftsRowsPerSession: limit("ftsRowsPerSession"),
+    inventoryTokens: limit("inventoryTokens"),
     coldPass: opts.coldPass !== false,
-    drillSessions: clamp(opts.drillSessions, DEFAULTS.drillSessions),
+    drillSessions,
     // Reserved semantic slots: min 0 (0 disables the reservation), never more
     // than the drill fan-out itself.
-    semanticSlots: Math.min(
-      clamp(opts.drillSessions, DEFAULTS.drillSessions),
-      Math.max(0, Math.floor(opts.semanticSlots ?? DEFAULTS.semanticSlots)),
-    ),
-    drillPageMessages: clamp(opts.drillPageMessages, DEFAULTS.drillPageMessages),
-    drillCharsPerSession: clamp(opts.drillCharsPerSession, DEFAULTS.drillCharsPerSession),
-    drillCharsPerQuery: clamp(opts.drillCharsPerQuery, DEFAULTS.drillCharsPerQuery),
-    deepCharsPerQuery: clamp(opts.deepCharsPerQuery, DEFAULTS.deepCharsPerQuery),
+    semanticSlots: Math.min(drillSessions, limit("semanticSlots", 0)),
+    drillPageMessages: limit("drillPageMessages"),
+    drillCharsPerSession: limit("drillCharsPerSession"),
+    drillCharsPerQuery: limit("drillCharsPerQuery"),
+    deepCharsPerQuery: limit("deepCharsPerQuery"),
   };
 
   // Ephemeral force-disables the semantic layer: its embedder writes model

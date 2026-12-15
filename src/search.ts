@@ -1,4 +1,4 @@
-import { tool } from "./tool-def.js";
+import { atMost, tool } from "./tool-def.js";
 import type { ToolDefinition, ToolContext } from "./host/opencode-v1-types.js";
 import {
   errmsg,
@@ -2657,10 +2657,7 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
         .describe(
           'Who wrote it (default "any"): human=typed by a person in a root session, delegated=written by an orchestrating agent (subagent prompts and subtask parts), injected=host/tool-injected or host-ignored user-role content, model=assistant output, title=session title, unknown=parentage could not be resolved. Accepts an array to union buckets. Different question from role, which is transport-level.',
         ),
-      sessionLimit: tool.schema
-        .number()
-        .min(1)
-        .max(limits.maxSessions)
+      sessionLimit: atMost(tool.schema.number().min(1), limits.maxSessions)
         .optional()
         .describe("Max sessions to drill (caps drill fan-out)"),
       sessions: tool.schema
@@ -2682,10 +2679,7 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
         .describe(
           "Opaque continuation from a prior deep response's nextCursor; resumes the sweep. If the original request named uncarded sessions via `sessions`, repeat that `sessions` arg on resume — the untrusted cursor alone only readmits ids the card store knows.",
         ),
-      results: tool.schema
-        .number()
-        .min(1)
-        .max(limits.maxResults)
+      results: atMost(tool.schema.number().min(1), limits.maxResults)
         .default(Math.min(10, limits.maxResults))
         .describe("Max returned results"),
       title: tool.schema.string().optional().describe("Pre-filter by session title"),

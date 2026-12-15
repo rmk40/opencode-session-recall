@@ -19,3 +19,14 @@ export function tool<Args extends z.ZodRawShape>(input: {
   return input;
 }
 tool.schema = z;
+
+/**
+ * `schema.max(limit)` when `limit` is finite, otherwise `schema` with no upper
+ * bound. zod writes a non-finite bound into the JSON Schema as
+ * `"maximum": null`, which model providers reject as an invalid tool schema,
+ * so a configured limit of `Infinity` (the default `maxSessions`) must leave
+ * the bound off rather than pass it through.
+ */
+export function atMost(schema: z.ZodNumber, limit: number): z.ZodNumber {
+  return Number.isFinite(limit) ? schema.max(limit) : schema;
+}
