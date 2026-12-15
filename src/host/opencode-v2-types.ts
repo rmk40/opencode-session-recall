@@ -6,8 +6,8 @@
  * workspace packages, none of which this plugin should depend on at runtime or
  * reference from its emitted `.d.ts`. The host calls `setup(context)` with
  * plain objects and functions, so the contract is structural and only the
- * subset `src/` touches is copied here. Checked against opencode `v2` at
- * commit `96f23508be` (`@opencode/plugin@2.0.18`):
+ * subset `src/` touches is copied here. Checked against opencode tag `v2.4.6`
+ * at commit `9f37636147` (`@opencode/plugin@2.4.6`):
  *
  * - `packages/plugin/src/promise/{plugin,session,tool,event,registration}.ts`
  * - `packages/schema/src/{tool,location}.ts`
@@ -73,7 +73,7 @@ export interface V2ToolResult {
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
-/** `Tool.Options`, the branch this plugin uses: a direct (non-Code-Mode)
+/** The part of `Tool.Options` this plugin uses: a direct (non-Code-Mode)
  *  tool sets `codemode: false`. */
 export interface V2ToolOptions {
   readonly codemode: false;

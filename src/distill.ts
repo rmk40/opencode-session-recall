@@ -1245,7 +1245,7 @@ export function topByFrequency(counts: Map<string, number>, n: number): string[]
     const entry = { token, count, at: index };
     if (heap.length < n) {
       heap.push(entry);
-      for (let i = heap.length - 1; i > 0; ) {
+      for (let i = heap.length - 1; i > 0;) {
         const parent = (i - 1) >> 1;
         if (before(heap[i]!, heap[parent]!) <= 0) break;
         swap(i, parent);
@@ -1253,7 +1253,7 @@ export function topByFrequency(counts: Map<string, number>, n: number): string[]
       }
     } else if (before(entry, heap[0]!) < 0) {
       heap[0] = entry;
-      for (let i = 0; ; ) {
+      for (let i = 0; ;) {
         const left = 2 * i + 1;
         let last = i;
         if (left < heap.length && before(heap[left]!, heap[last]!) > 0) last = left;

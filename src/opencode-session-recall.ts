@@ -19,7 +19,7 @@ type SessionRecallPlugin = {
  *
  * - v1 (`@opencode-ai/plugin` 1.3.4+) reads `id` and calls `server(ctx,
  *   options)`; it ignores `setup`.
- * - v2 (`@opencode/plugin` 2.0.x) decodes `{ id, setup }` and ignores
+ * - v2 (`@opencode/plugin` 2.x) decodes `{ id, setup }` and ignores
  *   `server`.
  *
  * v1.18+ additionally calls `setup` with a partial context; `setup` detects

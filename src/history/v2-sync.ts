@@ -469,8 +469,7 @@ export function createV2Sync(db: ReadOnlyDb, opts: V2SyncOptions = {}): DistillS
     const parts = await partState(sessionID, ids, false);
     const lines: string[] = [];
     let newest:
-      | { seq: number; id: string; updated: number; parts: number; partsUpdated: number }
-      | undefined;
+      { seq: number; id: string; updated: number; parts: number; partsUpdated: number } | undefined;
     for (const row of rows) {
       const id = str(row.id) ?? "";
       const own = parts.get(id);

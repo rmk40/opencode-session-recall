@@ -35,8 +35,7 @@ import { TEST_LIMITS } from "./helpers.js";
  *    sees it.
  *  `skip` lets that many write transactions pass first. */
 export type WorkerFault =
-  | { at: "before-commit" | "after-commit"; skip?: number }
-  | { at: "during-shutdown" };
+  { at: "before-commit" | "after-commit"; skip?: number } | { at: "during-shutdown" };
 
 /** One generation's handler, as the harness ran it. */
 export type HandlerSide = {

@@ -204,8 +204,7 @@ export function sessionContext(row: V2SessionRow): SessionContext {
 // ── Message decoding ─────────────────────────────────────────────────────────
 
 export type DecodedRow =
-  | { ok: true; row: V2MessageRow; data: Obj }
-  | { ok: false; row: V2MessageRow; reason: string };
+  { ok: true; row: V2MessageRow; data: Obj } | { ok: false; row: V2MessageRow; reason: string };
 
 /** Parse a row's `data` column; the `id`/`type` columns are authoritative. */
 export function decodeRow(row: V2MessageRow): DecodedRow {
@@ -224,8 +223,7 @@ export function decodeRow(row: V2MessageRow): DecodedRow {
 export const PART_TYPES = ["text", "reasoning", "tool"];
 
 export type DecodedPart =
-  | { ok: true; row: V2PartRow; item: Obj }
-  | { ok: false; row: V2PartRow; reason: string };
+  { ok: true; row: V2PartRow; item: Obj } | { ok: false; row: V2PartRow; reason: string };
 
 /**
  * Parse a part row's `data` into a content item. The `type` column wins over

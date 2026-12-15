@@ -199,8 +199,7 @@ export type ReadOnlyDb = Pick<SqliteDb, "get" | "all" | "close">;
  *  statement found a lock another connection held ({@link SqliteBusyError}),
  *  which may be gone on a later attempt. */
 export type ReadOnlyOpenResult =
-  | { ok: true; db: ReadOnlyDb }
-  | { ok: false; reason: string; busy?: string };
+  { ok: true; db: ReadOnlyDb } | { ok: false; reason: string; busy?: string };
 
 /** SQLite's primary result code for a lock another connection holds. Its
  *  extended codes keep it in their low byte. */

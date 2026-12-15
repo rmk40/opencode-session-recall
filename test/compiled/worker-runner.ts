@@ -44,8 +44,7 @@ export const V1_SCENARIO = join(ROOT, "test-dist", "v1-scenario.js");
  *  one real SQLite statement counting that many rows. It sets `flag` to 1
  *  just before. */
 export type StallRequest = { afterTx?: number; flag?: SharedArrayBuffer } & (
-  | { ms: number; rows?: undefined }
-  | { rows: number; ms?: undefined }
+  { ms: number; rows?: undefined } | { rows: number; ms?: undefined }
 );
 
 type Body<T> = T extends unknown ? Omit<T, "v" | "generation"> : never;

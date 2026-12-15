@@ -2143,7 +2143,7 @@ export function createV2HistorySource(db: ReadOnlyDb, opts: V2SourceOptions = {}
           ? { ok: true, value: undefined }
           : { ok: true, value: encodeV2Cursor(seq + 1) };
       if (exact) return startAt(start);
-      for (let hi = top; ; ) {
+      for (let hi = top; ;) {
         if (hi <= start) return startAt(start);
         const lo = Math.max(start, hi - SCAN_RANGE);
         await pause();

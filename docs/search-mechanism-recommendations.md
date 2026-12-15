@@ -22,8 +22,8 @@ Two distinct problems, ranked by leverage:
    `experimental.chat.system.transform`).
 
 2. **Relevance engine.** `recall`'s `smart`/`fuzzy` modes are built on \*\*Fuse.js
-   - hand-tuned additive boosts**. Fuse.js is a *fuzzy string matcher*, not a
-     *corpus relevance ranker*. It has no term-rarity (IDF) weighting, field-length
+   - hand-tuned additive boosts**. Fuse.js is a _fuzzy string matcher_, not a
+     _corpus relevance ranker_. It has no term-rarity (IDF) weighting, field-length
      normalization is explicitly disabled (`ignoreFieldNorm: true`), and "degraded
      mode" silently changes the ranking model under load. Replace the core ranker
      with a real **BM25 lexical index\*\* (npm-only, in-memory), keep Fuse for fuzzy

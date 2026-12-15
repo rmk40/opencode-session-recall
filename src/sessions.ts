@@ -470,15 +470,13 @@ export function sessions(
             .sort((a, b) => b.time.updated - a.time.updated || a.id.localeCompare(b.id));
           // Post-filter, across every page: the same total on each page.
           const childCount = selected.length;
-          const listed = selected.map(
-            (s): SessionItem => ({
-              id: s.id,
-              title: s.title,
-              directory: s.directory,
-              time: { created: s.time.created, updated: s.time.updated },
-              archived: s.time.archived != null,
-            }),
-          );
+          const listed = selected.map((s): SessionItem => ({
+            id: s.id,
+            title: s.title,
+            directory: s.directory,
+            time: { created: s.time.created, updated: s.time.updated },
+            archived: s.time.archived != null,
+          }));
           ctx.metadata({ title: `Found ${childCount} children of ${resolvedParent}` });
           const notes = [
             ...(withheld > 0

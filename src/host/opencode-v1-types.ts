@@ -1,6 +1,6 @@
 /**
  * Vendored opencode v1 plugin types (`@opencode-ai/plugin`), checked against
- * 1.18.23.
+ * 1.19.6.
  *
  * Only the surface `src/` touches is copied, member for member, so the host's
  * own declarations stay assignable to these (the host passes a richer

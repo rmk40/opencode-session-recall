@@ -1401,12 +1401,10 @@ describe.skipIf(!ENABLED)(`perf: card runtime on a ${BIG_CARDS}-card store`, () 
          ORDER BY time_updated DESC, session_id`,
         [1],
       )
-      .map(
-        (row): StaleCard => ({
-          sessionId: String(row.session_id),
-          timeUpdated: Number(row.time_updated),
-        }),
-      );
+      .map((row): StaleCard => ({
+        sessionId: String(row.session_id),
+        timeUpdated: Number(row.time_updated),
+      }));
     const expectedPending = Number(
       db.get("SELECT count(*) AS n FROM card WHERE repair_reason IS NOT NULL")?.n,
     );

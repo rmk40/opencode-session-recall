@@ -19,7 +19,7 @@ import entry from "../src/opencode-session-recall.js";
 
 /**
  * The vendored v2 types (`src/host/opencode-v2-types.ts`) against the real
- * `@opencode/plugin@2.0.18` declarations. Two directions matter:
+ * `@opencode/plugin@2.4.6` declarations. Two directions matter:
  *
  * - what the host hands us (context, tool context, hook events, editors) must
  *   be assignable to the vendored shape, or our code reads fields the host
