@@ -90,6 +90,43 @@ describe("parseOptions", () => {
       expect(limits.drillPageMessages).toBe(3);
     });
 
+    it("falls back to the default for a value that is not a finite number", () => {
+      for (const value of [Infinity, -Infinity, Number.NaN, "lots"]) {
+        const { limits } = parseOptions({
+          maxResults: value,
+          distillDelayMs: value,
+          semanticSlots: value,
+        });
+        expect(limits.maxResults).toBe(DEFAULTS.maxResults);
+        expect(limits.distillDelayMs).toBe(DEFAULTS.distillDelayMs);
+        expect(limits.semanticSlots).toBe(Math.min(DEFAULTS.drillSessions, DEFAULTS.semanticSlots));
+      }
+    });
+
+    it("keeps maxSessions unbounded when its value falls back", () => {
+      // Its default is Infinity, which the tool schemas leave off as a bound.
+      expect(parseOptions({ maxSessions: "lots" }).limits.maxSessions).toBe(Infinity);
+    });
+
+    it("warns for a value that falls back, naming the option, the value and the default", () => {
+      expect(parseOptions({ maxResults: "lots" }).warnings).toEqual([
+        `maxResults "lots" is not a finite number; using the default ${DEFAULTS.maxResults}`,
+      ]);
+      expect(parseOptions({ distillDelayMs: Infinity }).warnings).toEqual([
+        `distillDelayMs Infinity is not a finite number; using the default ${DEFAULTS.distillDelayMs}`,
+      ]);
+    });
+
+    it("does not warn for a finite, numeric-string, null or absent value", () => {
+      for (const maxResults of [7, 0, "7", null, undefined]) {
+        expect(parseOptions({ maxResults }).warnings).toEqual([]);
+      }
+    });
+
+    it("coerces a numeric string", () => {
+      expect(parseOptions({ maxResults: "7" }).limits.maxResults).toBe(7);
+    });
+
     it("disables the cold pass only for literal false", () => {
       expect(parseOptions({ coldPass: false }).limits.coldPass).toBe(false);
       expect(parseOptions({ coldPass: 0 }).limits.coldPass).toBe(true);
@@ -101,6 +138,10 @@ describe("parseOptions", () => {
       expect(parseOptions({ semanticSlots: 0 }).limits.semanticSlots).toBe(0);
       // drillSessions clamps to 1 first, and the slots follow it.
       expect(parseOptions({ drillSessions: 0, semanticSlots: 5 }).limits.semanticSlots).toBe(1);
+      // A drillSessions that falls back caps the slots at its default.
+      expect(parseOptions({ drillSessions: "lots", semanticSlots: 99 }).limits.semanticSlots).toBe(
+        DEFAULTS.drillSessions,
+      );
     });
   });
 

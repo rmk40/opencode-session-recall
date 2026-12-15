@@ -1,4 +1,4 @@
-import { tool } from "./tool-def.js";
+import { atMost, tool } from "./tool-def.js";
 import type { ToolDefinition, ToolContext } from "./host/opencode-v1-types.js";
 import { errmsg, coerceInt, optionalString, type Limits, type MessageItem } from "./types.js";
 import { fetchMessageWindow } from "./fetch-window.js";
@@ -29,22 +29,13 @@ If memory exists, store only durable findings surfaced here; skip ephemeral deta
     args: {
       sessionID: tool.schema.string().describe("Session containing the message"),
       messageID: tool.schema.string().describe("Center message to get context around"),
-      window: tool.schema
-        .number()
-        .min(0)
-        .max(limits.maxWindow)
+      window: atMost(tool.schema.number().min(0), limits.maxWindow)
         .default(Math.min(3, limits.maxWindow))
         .describe("Messages on each side; overridden by before/after"),
-      before: tool.schema
-        .number()
-        .min(0)
-        .max(limits.maxWindow)
+      before: atMost(tool.schema.number().min(0), limits.maxWindow)
         .optional()
         .describe("Messages before target; 0 allowed"),
-      after: tool.schema
-        .number()
-        .min(0)
-        .max(limits.maxWindow)
+      after: atMost(tool.schema.number().min(0), limits.maxWindow)
         .optional()
         .describe("Messages after target"),
       cursor: tool.schema

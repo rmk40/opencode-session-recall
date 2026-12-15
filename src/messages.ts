@@ -1,4 +1,4 @@
-import { tool } from "./tool-def.js";
+import { atMost, tool } from "./tool-def.js";
 import type { ToolDefinition, ToolContext } from "./host/opencode-v1-types.js";
 import type { Part } from "@opencode-ai/sdk/v2";
 import {
@@ -77,10 +77,7 @@ export function messages(source: HistorySource, gate: FetchGate, limits: Limits)
     description: `Browse a known session's messages, newest first (or oldest first), in bounded pages. With role or query set, it reads on until limit messages match or its scan budget runs out, and reports what it scanned. Pass cursor from a prior nextCursor to continue. Use after you know the session; for topical discovery across sessions use recall first.`,
     args: {
       sessionID: tool.schema.string().optional().describe("Session to browse; default current"),
-      limit: tool.schema
-        .number()
-        .min(1)
-        .max(limits.maxMessages)
+      limit: atMost(tool.schema.number().min(1), limits.maxMessages)
         .default(Math.min(10, limits.maxMessages))
         .describe("Max messages returned"),
       cursor: tool.schema
