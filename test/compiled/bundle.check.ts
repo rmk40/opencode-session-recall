@@ -89,7 +89,8 @@ beforeAll(async () => {
     ["pack", "--json", "--ignore-scripts", "--pack-destination", packed],
     { cwd: REPO_ROOT },
   );
-  const [pack] = JSON.parse(stdout) as Array<{ filename: string }>;
+  // A list of packs up to npm 11, an object keyed by package name from npm 12.
+  const [pack] = Object.values(JSON.parse(stdout) as Record<string, { filename: string }>);
   if (!pack) throw new Error("npm pack made no tarball");
   // A scratch project that installs the tarball as a user's would; its
   // dependencies come from npm's cache when it holds them.

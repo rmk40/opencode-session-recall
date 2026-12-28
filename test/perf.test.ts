@@ -12,7 +12,8 @@
  *   - Tier-1 card rank p95 < 50ms over 20 varied queries on ~4,700 cards.
  *   - Single-session distill+replace p50 < 150ms (20 sessions of ~64 parts),
  *     and the suppressed replace of the same sessions p50 < 50ms.
- *   - ftsSearch over ~50k slim-index rows < 100ms.
+ *   - ftsSearch over ~50k slim-index rows < 100ms, for a rare anchor and for
+ *     one that every row holds, and an exact-text lookup over them < 100ms.
  *   - A drilled smart query end-to-end (~100-session seeded store) < 1.5s.
  *   - Heap stays under 150MB (generous CI headroom; the 80MB steady
  *     target is validated live, not in vitest).
@@ -791,6 +792,87 @@ describe.skipIf(!ENABLED)("perf: distill-then-search gates", { timeout: 120_000 
         `[perf] ftsSearch(50k rows): p50=${percentile(latencies, 0.5).toFixed(2)}ms p95=${p95.toFixed(2)}ms (n=${latencies.length})`,
       );
       expect(p95).toBeLessThan(100);
+    } finally {
+      db!.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("lookups of text that most of ~50k slim-index rows share < 100ms", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "perf-common-"));
+    const db = await openSqlite(join(dir, "store.db"));
+    expect(db).not.toBeNull();
+    const store = openV1Store(db!)!;
+    try {
+      // Every row holds "everyrow.ts" and the words "gauge" and "offset"; one
+      // in a thousand holds them as "gauge offset".
+      for (let s = 0; s < 50; s++) {
+        const sid = `common-${s}`;
+        const rows = Array.from({ length: 1_000 }, (_, r): PartTextRow => {
+          const phrase = r === 500 ? "gauge offset" : "offset of a gauge";
+          const raw = `everyrow.ts ${phrase} ${tokenStream(s + r, 30)}`;
+          return {
+            partId: `${sid}-p${r}`,
+            messageId: `${sid}-m${r}`,
+            prevMessageId: null,
+            nextMessageId: null,
+            class: "human-text",
+            timeCreated: NOW - r,
+            raw,
+            norm: normalize(raw),
+          };
+        });
+        const card = makeSyntheticCard(s);
+        card.sessionId = sid;
+        card.rootId = sid;
+        store.replaceSessionParts(sid, rows, card);
+      }
+
+      const exact = (text: string) => async () =>
+        (
+          await store.exactSearchPausing(
+            { texts: [text], matches: (raw) => raw.includes(text), perSession: 10 },
+            async () => {},
+          )
+        ).hits.length;
+      const sessionIds = Array.from({ length: 12 }, (_, s) => `common-${s}`);
+      const lookups: Array<[string, () => Promise<number>]> = [
+        [
+          "ftsSearch, strong anchor in every row",
+          async () => store.ftsSearch({ strong: ["everyrow.ts"], weak: [] }).length,
+        ],
+        ["exact text in one row of a thousand", exact("gauge offset ")],
+        ["exact text in every row", exact("everyrow.ts")],
+        [
+          "exact text in 12 named sessions",
+          async () =>
+            (
+              await store.exactSearchPausing(
+                {
+                  sessions: sessionIds,
+                  matches: (raw) => raw.includes("gauge offset"),
+                  perSession: 10,
+                },
+                async () => {},
+              )
+            ).hits.length,
+        ],
+      ];
+      for (const [name, lookup] of lookups) {
+        for (let w = 0; w < 3; w++) await lookup();
+        const latencies: number[] = [];
+        for (let i = 0; i < 20; i++) {
+          const started = performance.now();
+          const hits = await lookup();
+          latencies.push(performance.now() - started);
+          expect(hits, name).toBeGreaterThan(0);
+        }
+        const p95 = percentile(latencies, 0.95);
+        console.log(
+          `[perf] ${name} (50k rows): p50=${percentile(latencies, 0.5).toFixed(2)}ms p95=${p95.toFixed(2)}ms (n=${latencies.length}, load ${loadAverage()})`,
+        );
+        expect(p95, name).toBeLessThan(100);
+      }
     } finally {
       db!.close();
       rmSync(dir, { recursive: true, force: true });

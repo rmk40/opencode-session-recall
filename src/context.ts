@@ -69,9 +69,9 @@ If memory exists, store only durable findings surfaced here; skip ephemeral deta
       }
 
       try {
-        // Bounded newest-first pagination — never an unpaginated whole-session
-        // fetch. Page size covers the requested window in one page for ordinary
-        // sessions; the cap bounds the worst case.
+        // Bounded pagination — never an unpaginated whole-session fetch. Page
+        // size covers the requested window in one page for ordinary sessions;
+        // the cap bounds the worst case.
         const pageMessages = Math.min(
           limits.maxMessages,
           Math.max(nb + na + 1, Math.min(25, limits.maxMessages)),
@@ -89,8 +89,8 @@ If memory exists, store only durable findings surfaced here; skip ephemeral deta
           (fn) => gate.runQuery(fn),
         );
         if (window.loadError) return writeError(window.loadError);
-        if (window.fetched === 0) return writeError("No messages returned");
-        if (window.centerIndex === -1) return writeError(`Message not found: ${messageID}`);
+        if (window.emptySession) return writeError("No messages returned");
+        if (window.missing !== undefined) return writeError(window.missing);
 
         let items: MessageItem[] = window.messages.map((m) => ({
           ...messageItem(m),

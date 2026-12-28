@@ -16,6 +16,7 @@ import {
   type Listing,
   type ListingOrder,
   type Lookup,
+  type MessageCursors,
   type MessagePage,
 } from "./source.js";
 import {
@@ -211,11 +212,13 @@ export const TESTED_MIGRATIONS: readonly string[] = [
 ];
 
 /** `session*` tables this build knows: the ones it reads and the ones
- *  opencode keeps beside them that hold nothing it indexes. */
+ *  opencode keeps beside them that hold no history it would miss
+ *  (`session_asset` is an index opencode rebuilds from the messages). */
 const KNOWN_SESSION_TABLES = new Set([
   "session",
   "session_share",
   "session_inbox",
+  "session_asset",
   "session_message",
   "session_part",
   "session_v2",
@@ -500,8 +503,10 @@ const PAGE_ATTEMPTS = 3;
 const SCAN_RANGE = 2_000;
 /** Rows one seek or floor read returns from the creation-time index. */
 const SCAN_PAGE = 1_000;
-/** Rows one seek or floor examines in all before it gives up (the walk then
- *  starts at the newest page, or cannot stop at the lower bound). */
+/** How much one seek or floor reads before it settles for the best seq found
+ *  so far: the rows read by creation time plus the seqs its range reads
+ *  covered. Seqs are sparse (a session's top seq can be several times its row
+ *  count), so the rows actually examined are usually far fewer. */
 const SCAN_ROWS_MAX = 40_000;
 
 /** Which way a page walks a session's rows by `seq`. */
@@ -2092,8 +2097,12 @@ export function createV2HistorySource(db: ReadOnlyDb, opts: V2SourceOptions = {}
      * found so far, each over at most {@link SCAN_RANGE} seqs: the first row
      * at or before `until` they meet is exact as well. Whichever finishes
      * first answers, so the cost follows the smaller of the history up to
-     * `until` and the history after it. Past {@link SCAN_ROWS_MAX} rows the
-     * walk starts at the newest page instead.
+     * `until` and the history after it. Once the rows paged and the seqs
+     * covered add up to {@link SCAN_ROWS_MAX}, the highest seq found so far
+     * answers. It is the highest among at least the {@link SCAN_PAGE} newest
+     * rows at or before `until`, so a row above it would have to be out of
+     * time order with more rows than that, where a retried step is out of
+     * order with a few.
      */
     async seekPage(o): Promise<Lookup<string | null | undefined>> {
       const invalid = timeError("seek", o.until);
@@ -2160,9 +2169,8 @@ export function createV2HistorySource(db: ReadOnlyDb, opts: V2SourceOptions = {}
         examined += hi - lo;
         hi = lo;
         if (hi <= start) return startAt(start);
-        if (examined >= SCAN_ROWS_MAX) return { ok: true, value: undefined };
-        if (await pageDown()) return startAt(start);
-        if (examined >= SCAN_ROWS_MAX) return { ok: true, value: undefined };
+        if (examined >= SCAN_ROWS_MAX) return startAt(start);
+        if ((await pageDown()) || examined >= SCAN_ROWS_MAX) return startAt(start);
       }
     },
 
@@ -2175,7 +2183,9 @@ export function createV2HistorySource(db: ReadOnlyDb, opts: V2SourceOptions = {}
      * far, each over at most {@link SCAN_RANGE} seqs: the first row inside the
      * window they meet is exact as well. Whichever finishes first answers, so
      * the cost follows the smaller of the window and the history before it.
-     * Past {@link SCAN_ROWS_MAX} rows it answers undefined.
+     * Once the rows paged and the seqs covered add up to
+     * {@link SCAN_ROWS_MAX}, the lowest seq found so far answers, for the
+     * reason {@link seekPage} gives.
      */
     async seqFloor(o): Promise<Lookup<number | null | undefined>> {
       const invalid =
@@ -2239,10 +2249,39 @@ export function createV2HistorySource(db: ReadOnlyDb, opts: V2SourceOptions = {}
         examined += hi - lo;
         lo = hi;
         if (lo >= floor!) return { ok: true, value: floor! };
-        if (examined >= SCAN_ROWS_MAX) return { ok: true, value: undefined };
-        if (await pageUp()) return { ok: true, value: floor! };
-        if (examined >= SCAN_ROWS_MAX) return { ok: true, value: undefined };
+        if (examined >= SCAN_ROWS_MAX) return { ok: true, value: floor! };
+        if ((await pageUp()) || examined >= SCAN_ROWS_MAX) return { ok: true, value: floor! };
       }
+    },
+
+    async cursorsAt(o): Promise<Lookup<MessageCursors>> {
+      const fork = forkBinds(o.sessionID);
+      if (!fork) return sessionNotFound(o.sessionID);
+      // One primary-key read: no yield before it.
+      const row = read("message position", () =>
+        db.get(
+          `SELECT seq FROM session_message
+           WHERE id = ? AND session_id = ? AND ${CONTENT_FILTER} AND ${FORK_FILTER} LIMIT ?`,
+          [o.messageID, o.sessionID, ...fork, 1],
+        ),
+      );
+      if (!row) {
+        return { ok: false, reason: "not-found", error: `Message not found: ${o.messageID}` };
+      }
+      const seq = asNumber(row.seq);
+      if (seq === null || seq < 0 || !Number.isSafeInteger(seq + 1)) {
+        return {
+          ok: false,
+          reason: "unsupported",
+          error: `message ${o.messageID} is at a position no page cursor can name`,
+        };
+      }
+      // A newest-first cursor reads rows below its seq, so it names the one
+      // past the message.
+      return {
+        ok: true,
+        value: { older: encodeV2Cursor(seq + 1), newer: encodeV2AscendingCursor(seq) },
+      };
     },
 
     async getMessage(sessionID, messageID, o = {}): Promise<Lookup<HistoryMessage>> {

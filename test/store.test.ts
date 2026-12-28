@@ -2050,7 +2050,35 @@ describe("plain-word anchor selection", () => {
     const hits = store.ftsSearch({ strong: ["launcher"], weak: ["common", "mid"] });
     expect(parts(hits)).toEqual(["r0"]);
     expect(matches).toEqual(['"launcher"']);
-    expect(counts).toEqual([]);
+    expect(counts.map((count) => count.anchor)).toEqual(['"launcher"']);
+    db.close();
+  });
+
+  it("ranks strong anchors only while fewer rows than the budget hold them all", async () => {
+    const { db, store, matches } = await anchorStore();
+    // "mid" is in r0 to r3.
+    const ranked = store.ftsSearch({ strong: ["mid"], weak: [], weakRowBudget: 5 });
+    expect(matches).toEqual(['"mid"']);
+    expect(ranked.every((hit) => Number.isFinite(hit.score))).toBe(true);
+    matches.length = 0;
+    const newest = store.ftsSearch({ strong: ["mid"], weak: [], weakRowBudget: 4, limit: 3 });
+    expect(matches).toEqual([]);
+    expect(parts(newest)).toEqual(["r3", "r2", "r1"]);
+    expect(newest.map((hit) => hit.score)).toEqual([-Infinity, -Infinity, -Infinity]);
+    db.close();
+  });
+
+  it("does not rank rare rows when one of their strong anchors is in five times the budget's rows", async () => {
+    const { db, store, matches } = await anchorStore();
+    // Only r0 holds both; "common" is in 12 rows. The cap is five times the
+    // budget: 10 rows, then 15.
+    const input = { strong: ["launcher", "common"], weak: [] };
+    const unranked = store.ftsSearch({ ...input, weakRowBudget: 2 });
+    expect(parts(unranked)).toEqual(["r0"]);
+    expect(matches).toEqual([]);
+    const ranked = store.ftsSearch({ ...input, weakRowBudget: 3 });
+    expect(parts(ranked)).toEqual(["r0"]);
+    expect(matches).toHaveLength(1);
     db.close();
   });
 

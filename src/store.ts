@@ -9,6 +9,7 @@ import {
 } from "./sqlite.js";
 import { loadFs, loadPath, loadOs, type FsLike } from "./node-import.js";
 import { EMBED_REPRESENTATION } from "./embedding-text.js";
+import { tokenText } from "./normalize.js";
 import { macrotask, runSteps, runStepsPausing, type Steps } from "./yield.js";
 
 /**
@@ -126,8 +127,35 @@ export const WEAK_MATCH_ROWS = 20_000;
 /** A word the plain-word OR leaves out still ranks its rows while it is in
  *  fewer than this many times the budget's rows. The cap bounds cost:
  *  `bm25()` reads every row of each phrase in the match to weigh it, so a
- *  word past the cap would cost a walk of its whole posting list. */
+ *  word past the cap would cost a walk of its whole posting list. The strong
+ *  anchors of one lookup are ranked under the same cap. */
 const RANKING_ROWS_FACTOR = 5;
+
+/** Texts an exact-text lookup looks up at most. */
+export const EXACT_TEXTS_MAX = 24;
+/** Rows one index statement of an exact-text lookup lists. */
+export const EXACT_LIST_ROWS = 1_000;
+/** Rows an exact-text lookup reads in all, newest first. */
+export const EXACT_READ_ROWS = 2_000;
+/** Rows it reads per statement: each holds a few KB of text. */
+const EXACT_READ_PAGE = 100;
+/** Rows it reads per statement of one session, which lie side by side. */
+const EXACT_SESSION_PAGE = 250;
+/** Words of a text it requires at most, the longest ones. */
+const EXACT_WORDS_MAX = 12;
+/** Shorter words are left out while the text has longer ones: they are in so
+ *  many rows that they narrow nothing. */
+const EXACT_WORD_CHARS = 3;
+/** The shortest word matched by its beginning. FTS5 merges the rows of every
+ *  word with that beginning before it returns one, which takes most of a
+ *  second for one or two letters of a large index. */
+const EXACT_PREFIX_CHARS = 4;
+/** A word in this many rows is not matched by its beginning either: its own
+ *  rows are plenty, and the merge would cost what a short one does. */
+const EXACT_PREFIX_ROWS = 2_000;
+/** A phrase is looked up only when one of its words is in fewer rows: FTS5
+ *  walks the words' rows together, so the rarest one bounds the cost. */
+const EXACT_PHRASE_ROWS = 50_000;
 
 // A lease whose heartbeat predates any realistic (or injected) cutoff, so a
 // freshly created lease row is always immediately acquirable.
@@ -590,14 +618,38 @@ export type PartTextRow = {
 };
 
 /** A slim-index lookup. `strong` anchors (code tokens and phrases) are all
- *  required; without one, the lookup matches the `weak` anchors (plain words)
- *  as {@link Store.ftsSearch} describes, under `weakRowBudget` (default
- *  {@link WEAK_MATCH_ROWS}). `limit` caps the rows returned (default 200). */
+ *  required; without one, the lookup matches the `weak` anchors (plain words).
+ *  {@link Store.ftsSearch} says how `weakRowBudget` (default
+ *  {@link WEAK_MATCH_ROWS}) bounds either. `limit` caps the rows returned
+ *  (default 200). */
 export type FtsQuery = {
   strong: string[];
   weak: string[];
   limit?: number;
   weakRowBudget?: number;
+};
+
+/** An exact-text lookup (see {@link Store.exactSearchPausing}): in every
+ *  session, for rows holding one of `texts`, or in the `sessions` named. */
+export type ExactQuery = ({ texts: readonly string[] } | { sessions: readonly string[] }) & {
+  /** Whether a row's stored text matches. */
+  matches: (text: string) => boolean;
+  /** Rows returned per session at most, its newest ones. */
+  perSession: number;
+  /** Keep rows created after this time (ms epoch). */
+  after?: number;
+  /** Keep rows created before this time (ms epoch). */
+  before?: number;
+  /** Row classes to keep. Default: all. */
+  classes?: readonly string[];
+};
+
+/** The rows an exact-text lookup found, newest written first and unscored. */
+export type ExactHits = {
+  hits: FtsHit[];
+  /** More rows hold a text's words than were tested, or it has none to look
+   *  up, so a session without a hit may well hold it. */
+  capped: boolean;
 };
 
 /** One FTS match, carrying the drill-down targets captured during distillation. */
@@ -1017,6 +1069,9 @@ export type Store = {
   /**
    * Look slim-index rows up. With a strong anchor, every strong anchor is
    * required, the weak ones are ignored and rows come best `bm25()` first.
+   * Ranking reads every matching row, so when the budget's rows or more hold
+   * all the anchors, or five times as many hold one of them, the newest rows
+   * come first instead, unscored.
    *
    * Without one, the weak anchors (plain words) are looked up in two steps.
    * When there are two or more and between one and budget-1 rows hold them
@@ -1033,6 +1088,24 @@ export type Store = {
    *  statements, so a plain-word lookup's several statements do not run in
    *  one slice of the event loop. The statements and rows are the same. */
   ftsSearchPausing(input: FtsQuery, pause: () => Promise<void>): Promise<FtsHit[]>;
+  /**
+   * The slim-index rows whose stored text `matches`, awaiting `pause` around
+   * its statements as {@link Store.ftsSearchPausing} does. No row holds tool
+   * output, a long text past its cap or a session's messages past its row cap.
+   *
+   * With `sessions`, the indexed rows of each are tested, newest first, until
+   * `perSession` of them match.
+   *
+   * With `texts` (the first {@link EXACT_TEXTS_MAX}), the index names the
+   * candidates. It holds words, not text, so per text the rows that hold all
+   * its words are listed ({@link exactTerms}). When {@link EXACT_LIST_ROWS}
+   * or more do, only the newest of them are, with the ones that hold the words
+   * as a phrase. At most {@link EXACT_READ_ROWS} of them all are tested.
+   * Finding no row never proves that none holds the text, even when the hits
+   * are not `capped`: a text that starts inside a word of a row, or ends
+   * inside a path or a short or common word, can be missed.
+   */
+  exactSearchPausing(input: ExactQuery, pause: () => Promise<void>): Promise<ExactHits>;
   getMeta(key: string): string | undefined;
   setMeta(key: string, value: string): void;
   /**
@@ -1084,6 +1157,7 @@ export type ReadStore = Pick<
   | "cardSessionIds"
   | "ftsSearch"
   | "ftsSearchPausing"
+  | "exactSearchPausing"
   | "getMeta"
   | "leaseStatus"
 >;
@@ -1686,6 +1760,84 @@ function rankedMatch(
   return `(${keptOr}) AND (${all.join(" OR ")})`;
 }
 
+/** The words of the `norm` column, which splits names at their separators. */
+const NORM_WORD = /[\p{L}\p{M}\p{N}]+/gu;
+/** The words of the `raw` column, which keeps `_-./` in them (the DDL's
+ *  `tokenchars`), so a path is one word there. */
+const RAW_WORD = /[\p{L}\p{M}\p{N}_\-./]+/gu;
+
+/** The words of a text, those a row must hold whole and the one it may hold
+ *  the beginning of. */
+export type TextWords = { whole: string[]; open?: string };
+/** Words of a text as one column of the index holds them. */
+export type ColumnWords = TextWords & { column: "norm" | "raw" };
+
+/** The words `pattern` finds in `text`, in order. Where the text ends inside
+ *  its last one, that word may go on in a row, so it is matched by its
+ *  beginning, unless it is too short for that. A path is matched whole: every
+ *  path below a folder begins with it, and FTS5 merges the rows of all of
+ *  those before it returns one. */
+function textWords(text: string, pattern: RegExp): TextWords & { cut: boolean } {
+  const found = [...text.matchAll(pattern)];
+  const words = found.map((match) => match[0]);
+  const last = found[found.length - 1];
+  if (!last || last.index + last[0].length < text.length || last[0].includes("/")) {
+    return { whole: words, cut: false };
+  }
+  return last[0].length >= EXACT_PREFIX_CHARS
+    ? { whole: words.slice(0, -1), open: last[0], cut: true }
+    : { whole: words, cut: true };
+}
+
+/** The words worth asking for in any order: the longest ones, without the
+ *  short ones when there are others, nor one the text may end inside (`cut`)
+ *  that is matched whole. */
+function selective({ whole, open, cut }: TextWords & { cut: boolean }): TextWords {
+  const sure = cut && open === undefined && whole.length > 1 ? whole.slice(0, -1) : whole;
+  const long = sure.filter((word) => word.length >= EXACT_WORD_CHARS);
+  const kept = long.length > 0 || open !== undefined ? long : sure;
+  return {
+    whole: [...new Set(kept)].sort((a, b) => b.length - a.length).slice(0, EXACT_WORDS_MAX),
+    ...(open !== undefined && { open }),
+  };
+}
+
+/**
+ * What an exact-text lookup asks the index for.
+ *
+ * A row that holds the text holds all the words of one of `anyOf`, in no
+ * order. The `raw` column folds case and splits no name, so it finds `GitHub`
+ * by `github` and the reverse, but a file name inside a longer path is not a
+ * word of its own there. The `norm` column splits names at separators and at
+ * case changes, so it finds that file name, but it holds `GitHub` as two
+ * words, so a text whose case changes is asked for both ways. (`github`
+ * inside `src/GitHub.ts` is found by neither.)
+ *
+ * `phrase` are the words as the `raw` column holds them, in order, for a text
+ * of several: far fewer rows hold a phrase of common words than hold the
+ * words.
+ */
+export function exactTerms(text: string): { anyOf: ColumnWords[]; phrase?: TextWords } {
+  const lower = text.toLowerCase();
+  const inRaw = textWords(lower, RAW_WORD);
+  const joined = textWords(lower, NORM_WORD);
+  const split = textWords(tokenText(text), NORM_WORD);
+  const anyOf: ColumnWords[] = [
+    { column: "raw", ...selective(inRaw) },
+    { column: "norm", ...selective(joined) },
+  ];
+  if (split.whole.join(" ") !== joined.whole.join(" ") || split.open !== joined.open) {
+    anyOf.push({ column: "norm", ...selective(split) });
+  }
+  const { whole, open } = inRaw;
+  return {
+    anyOf: anyOf.filter((words) => words.whole.length > 0 || words.open !== undefined),
+    ...(whole.length + (open === undefined ? 0 : 1) > 1 && {
+      phrase: { whole, ...(open !== undefined && { open }) },
+    }),
+  };
+}
+
 // ── Schema management ────────────────────────────────────────────────────────
 
 /** What the fence reads through: single-row statements, which both a full
@@ -2258,6 +2410,7 @@ function readOnlyView(store: Store): ReadStore {
     cardSessionIds: store.cardSessionIds.bind(store),
     ftsSearch: store.ftsSearch.bind(store),
     ftsSearchPausing: store.ftsSearchPausing.bind(store),
+    exactSearchPausing: store.exactSearchPausing.bind(store),
     getMeta: store.getMeta.bind(store),
     leaseStatus: store.leaseStatus.bind(store),
   };
@@ -3272,10 +3425,31 @@ class SqliteStore implements Store {
       input.limit != null && Number.isFinite(input.limit) && input.limit > 0
         ? Math.floor(input.limit)
         : DEFAULT_FTS_LIMIT;
-    // Strong anchors as before; only a plain-word lookup is bounded.
     const strong = buildMatch(input.strong ?? [], []);
-    if (strong) return this.scoredRows(strong, limit);
+    if (strong) return yield* this.anchorRows(input.strong, strong, budget, limit);
     return yield* this.plainWordRows(input.weak ?? [], budget, limit);
+  }
+
+  /** The rows holding every strong anchor (`match`), ranked while that reads
+   *  few enough rows (see {@link Store.ftsSearch}), else newest first. */
+  private *anchorRows(
+    anchors: readonly string[],
+    match: string,
+    budget: number,
+    limit: number,
+  ): Steps<FtsHit[]> {
+    const phrases = [...new Set(anchors.map(quoteAnchor).filter((a): a is string => a !== null))];
+    const rankCap = Math.min(budget * RANKING_ROWS_FACTOR, Number.MAX_SAFE_INTEGER);
+    let ranked = this.matchRows(match, budget) < budget;
+    if (phrases.length > 1) {
+      for (const phrase of phrases) {
+        if (!ranked) break;
+        yield;
+        ranked = this.matchRows(phrase, rankCap) < rankCap;
+      }
+    }
+    yield;
+    return ranked ? this.scoredRows(match, limit) : this.recentRows(match, limit);
   }
 
   /** A lookup by plain words under `budget` (see {@link Store.ftsSearch}),
@@ -3357,6 +3531,164 @@ class SqliteStore implements Store {
       [match, cap],
     );
     return asNumber(row?.n);
+  }
+
+  async exactSearchPausing(input: ExactQuery, pause: () => Promise<void>): Promise<ExactHits> {
+    await pause();
+    const found = await runStepsPausing(this.exactSteps(input), pause);
+    await pause();
+    return found;
+  }
+
+  /** The exact-text lookup as steps that stop between its statements. */
+  private *exactSteps(input: ExactQuery): Steps<ExactHits> {
+    const hits: FtsHit[] = [];
+    const taken = new Map<string, number>();
+    const wanted = (sessionId: string): boolean => (taken.get(sessionId) ?? 0) < input.perSession;
+    /** Test the rows `where` selects, newest first, and take the ones that
+     *  match. A row outside the time bounds is read without its text, most of
+     *  which lies on pages of its own. */
+    const check = (where: string, params: SqlValue[]): Row[] => {
+      const rows = this.db.all(
+        `SELECT id, session_id, part_id, message_id, prev_message_id, next_message_id, class,
+           CASE WHEN time_created > ? AND time_created < ? THEN raw END AS raw
+         FROM part_text WHERE ${where}`,
+        [
+          input.after ?? Number.MIN_SAFE_INTEGER,
+          input.before ?? Number.MAX_SAFE_INTEGER,
+          ...params,
+        ],
+      );
+      for (const row of rows) {
+        const sessionId = asString(row.session_id);
+        if (typeof row.raw !== "string" || !wanted(sessionId)) continue;
+        if (input.classes && !input.classes.includes(asString(row.class))) continue;
+        if (!input.matches(row.raw)) continue;
+        hits.push(ftsHitOf(row, Number.NEGATIVE_INFINITY));
+        taken.set(sessionId, (taken.get(sessionId) ?? 0) + 1);
+      }
+      return rows;
+    };
+
+    if ("sessions" in input) {
+      for (const sessionId of new Set(input.sessions)) {
+        let below = Number.MAX_SAFE_INTEGER;
+        for (let more = true; more && wanted(sessionId);) {
+          yield;
+          const rows = check("session_id=? AND id < ? ORDER BY id DESC LIMIT ?", [
+            sessionId,
+            below,
+            EXACT_SESSION_PAGE,
+          ]);
+          below = asNumber(rows[rows.length - 1]?.id);
+          more = rows.length === EXACT_SESSION_PAGE;
+        }
+      }
+      return { hits, capped: false };
+    }
+
+    const texts = input.texts.slice(0, EXACT_TEXTS_MAX);
+    let capped = texts.length < input.texts.length;
+    const listed = new Set<number>();
+    const common = new Set<number>();
+    for (const [i, text] of texts.entries()) {
+      if (i > 0) yield;
+      const found = yield* this.exactCandidates(text);
+      capped ||= !found.all;
+      for (const id of found.listed) listed.add(id);
+      for (const id of found.common) common.add(id);
+    }
+    // The rows of a common word are read only as far as the others leave room.
+    const newestFirst = (ids: Iterable<number>): number[] => [...ids].sort((a, b) => b - a);
+    const candidates = [...new Set([...newestFirst(listed), ...newestFirst(common)])];
+    capped ||= candidates.length > EXACT_READ_ROWS;
+    const ids = newestFirst(candidates.slice(0, EXACT_READ_ROWS));
+    for (let at = 0; at < ids.length; at += EXACT_READ_PAGE) {
+      yield;
+      const page = ids.slice(at, at + EXACT_READ_PAGE);
+      check(`id IN (${page.map(() => "?").join(", ")}) ORDER BY id DESC`, page);
+    }
+    return { hits, capped };
+  }
+
+  /**
+   * The rows that may hold `text`: `listed` are those of the lookups whose
+   * rows the index lists in full, `common` the newest ones of the lookups it
+   * does not. `all` says that every row it lists for the text is among them.
+   */
+  private *exactCandidates(
+    text: string,
+  ): Steps<{ listed: number[]; common: number[]; all: boolean }> {
+    const { anyOf, phrase } = exactTerms(text);
+    const listed: number[] = [];
+    const common: number[] = [];
+    for (const { column, whole, open } of anyOf) {
+      const terms = whole.map((word) => `"${word}"`);
+      if (open !== undefined) {
+        terms.push(this.openTerm(column, open, `"${open}"`));
+        yield;
+      }
+      const ids = this.rowidsOf(`{${column}} : (${terms.join(" AND ")})`);
+      yield;
+      if (ids.length < EXACT_LIST_ROWS) {
+        listed.push(...ids);
+        continue;
+      }
+      if (column === "norm") {
+        common.push(...ids);
+        continue;
+      }
+      // Rows holding the words apart crowd out the ones holding the text. When
+      // too many hold the text itself, the other column would only add more.
+      const inOrder = phrase && (yield* this.phraseRows(phrase));
+      if (!inOrder || inOrder.length >= EXACT_LIST_ROWS) {
+        common.push(...(inOrder ?? ids));
+        break;
+      }
+      common.push(...ids);
+      listed.push(...inOrder);
+    }
+    // The index holds words, so it cannot look up a text without one.
+    return { listed, common, all: anyOf.length > 0 && common.length === 0 };
+  }
+
+  /** The newest rows that hold `phrase` in order, or undefined when every word
+   *  of it is too common to look that up. */
+  private *phraseRows(phrase: TextWords): Steps<number[] | undefined> {
+    const words = phrase.open === undefined ? phrase.whole : [...phrase.whole, phrase.open];
+    let affordable = false;
+    for (const word of [...new Set(words)].sort((a, b) => b.length - a.length).slice(0, 4)) {
+      affordable = this.matchRows(`{raw} : "${word}"`, EXACT_PHRASE_ROWS) < EXACT_PHRASE_ROWS;
+      yield;
+      if (affordable) break;
+    }
+    if (!affordable) return undefined;
+    let match = `"${words.join(" ")}"`;
+    if (phrase.open !== undefined) {
+      match = this.openTerm("raw", phrase.open, match);
+      yield;
+    }
+    const ids = this.rowidsOf(`{raw} : (${match})`);
+    yield;
+    return ids;
+  }
+
+  /** `quoted`, which ends in the word `open`, matching longer words that begin
+   *  with `open` too unless `open` itself is already common. */
+  private openTerm(column: "raw" | "norm", open: string, quoted: string): string {
+    const rows = this.matchRows(`{${column}} : "${open}"`, EXACT_PREFIX_ROWS);
+    return rows < EXACT_PREFIX_ROWS ? `${quoted} *` : quoted;
+  }
+
+  /** The rowids a MATCH expression matches, newest written first, the first
+   *  {@link EXACT_LIST_ROWS}. */
+  private rowidsOf(match: string): number[] {
+    return this.db
+      .all("SELECT rowid AS id FROM part_fts WHERE part_fts MATCH ? ORDER BY rowid DESC LIMIT ?", [
+        match,
+        EXACT_LIST_ROWS,
+      ])
+      .map((row) => asNumber(row.id));
   }
 
   getMeta(key: string): string | undefined {

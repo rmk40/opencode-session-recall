@@ -603,27 +603,30 @@ describe("parentage plumbing", () => {
     expect(human.results).toEqual([]);
   });
 
-  it("targetFor's metadata-less fallback (deep on an uncarded single target) yields unknown", async () => {
-    const h = makeAuthorshipHarness();
-    const { recall } = await setup(h);
-    const fresh = addSession(h, "s-deep-uncarded", "Deep Uncarded", NOW - 4_000);
-    h.messagesBySession[fresh.id] = [
-      bundle(userMessage("m-du-1", fresh.id, NOW - 4_500), [
-        textPart("p-du-1", fresh.id, "m-du-1", "quarkbeam swept without any card"),
-      ]),
-    ];
-
-    const out = await runTool<SearchOutput>(recall, {
-      query: "quarkbeam",
-      match: "smart",
-      results: 50,
-      explain: true,
-      deep: true,
-      sessionID: "s-deep-uncarded",
-    });
-    expect(out.ok).toBe(true);
-    expect(authorshipOfResult(out, "p-du-1")).toBe("unknown");
-  });
+  it.each([
+    { lookup: "finds a top-level session", fails: false, author: "human", kept: 1 },
+    { lookup: "fails", fails: true, author: "unknown", kept: 0 },
+  ])(
+    "a deep sweep of one uncarded session calls its prompts $author when the lookup $lookup",
+    async ({ fails, author, kept }) => {
+      const id = "s-deep-uncarded";
+      const throws = new Set(fails ? [id] : []);
+      const h = makeAuthorshipHarness({ getThrows: throws, unscopedGetThrows: throws });
+      const { recall } = await setup(h);
+      const fresh = addSession(h, id, "Deep Uncarded", NOW - 4_000);
+      h.messagesBySession[fresh.id] = [
+        bundle(userMessage("m-du-1", fresh.id, NOW - 4_500), [
+          textPart("p-du-1", fresh.id, "m-du-1", "quarkbeam swept without any card"),
+        ]),
+      ];
+      const args = { query: "quarkbeam", type: "text", results: 50, deep: true, sessionID: id };
+      const out = await runTool<SearchOutput>(recall, { ...args, explain: true });
+      expect(out.ok).toBe(true);
+      expect(authorshipOfResult(out, "p-du-1")).toBe(author);
+      const human = await runTool<SearchOutput>(recall, { ...args, authorship: "human" });
+      expect(human.results).toHaveLength(kept);
+    },
+  );
 
   it("adds no session.get fetches — parentage rides existing metadata", async () => {
     const h = makeAuthorshipHarness();

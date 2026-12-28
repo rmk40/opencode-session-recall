@@ -1494,6 +1494,103 @@ describe("drill per-target accounting", () => {
     ]);
   });
 
+  it("walks past pages that match no anchor with readOn, to the session's end or its budget", async () => {
+    // Page size 1: every message between the newest and the oldest lacks
+    // "alpha".
+    const graph: Graph = {
+      messagesBySession: {
+        "s-a": [
+          note("s-a", "a1", 1000, "alpha oldest"),
+          note("s-a", "a2", 2000, sized("chatter", 100)),
+          note("s-a", "a3", 3000, sized("chatter", 100)),
+          note("s-a", "a4", 4000, "alpha newest"),
+        ],
+      },
+    };
+    const { source } = makeControlledSource(graph);
+    const input = { ...poolsInput([revised("s-a")], "alpha"), readOn: true };
+    const whole = await newDrill(source, { drillPageMessages: 1 }).pools(input);
+    expect(poolTexts(whole, "s-a").at(-1)).toBe("alpha oldest");
+    expect(whole.targets).toMatchObject([{ fetched: 4, stop: "end" }]);
+
+    const cut = await newDrill(source, {
+      drillPageMessages: 1,
+      drillCharsPerSession: 150,
+    }).pools(input);
+    expect(cut.targets).toMatchObject([{ fetched: 3, stop: "sessionBudget" }]);
+  });
+
+  it("returns a hinted message with hitsFirst although the walk uses up the session's budget", async () => {
+    const graph: Graph = {
+      messagesBySession: {
+        "s-a": [
+          note("s-a", "a1", 1000, "alpha archived"),
+          note("s-a", "a2", 2000, "chatter"),
+          note("s-a", "a3", 3000, sized("alpha recent", 400)),
+        ],
+      },
+    };
+    const { source, ctl } = makeControlledSource(graph);
+    const input = poolsInput([revised("s-a")], "alpha", { "s-a": [ftsHit("s-a", "a1")] });
+    const limits = { drillPageMessages: 1, drillCharsPerSession: 300 };
+
+    const out = await newDrill(source, limits).pools({ ...input, hitsFirst: true });
+    expect(ctl.lookups.map((l) => l.messageID)).toEqual(["a1"]);
+    expect(poolTexts(out, "s-a").at(-1)).toBe("alpha archived");
+    expect(out.targets).toMatchObject([{ fetched: 2, stop: "sessionBudget" }]);
+  });
+
+  it("reads no page once lookups with hitsFirst have used up a budget, and names that budget", async () => {
+    // Either lookup alone spends the session's 200 chars, or, outside the
+    // window, the 400 chars a query budget of 100 allows there.
+    const { source, ctl } = makeControlledSource({
+      messagesBySession: {
+        "s-a": [
+          note("s-a", "a1", 1000, sized("alpha archived", 400)),
+          note("s-a", "a2", 2000, sized("alpha archived too", 400)),
+          note("s-a", "a3", 5000, "alpha recent"),
+        ],
+      },
+    });
+    const hits = { "s-a": [ftsHit("s-a", "a1"), ftsHit("s-a", "a2")] };
+    const input = { ...poolsInput([revised("s-a")], "alpha", hits), hitsFirst: true };
+
+    const session = await newDrill(source, { drillCharsPerSession: 200 }).pools(input);
+    expect(poolTexts(session, "s-a")).toHaveLength(1);
+    expect(session.targets).toMatchObject([{ fetched: 1, stop: "sessionBudget" }]);
+    const query = await newDrill(source, { drillCharsPerQuery: 100 }).pools({
+      ...input,
+      window: { after: 4500 },
+    });
+    expect(query.targets).toMatchObject([{ fetched: 1, candidate: 0, stop: "queryBudget" }]);
+    expect(ctl.lookups.map((l) => l.messageID)).toEqual(["a1", "a1"]);
+    expect(ctl.pages).toEqual([]);
+  });
+
+  it("names the messages the source cut short, in a drill and in a deep sweep", async () => {
+    const whole = note("s-a", "a1", 1000, "alpha one");
+    const cut = {
+      ...note("s-a", "a2", 2000, "alpha two"),
+      partial: { nextOrdinal: 1, omittedParts: 3, omittedBytes: 9_000 },
+    };
+    const { source } = makeControlledSource({
+      messagesBySession: { "s-a": [whole, cut], "s-b": [note("s-b", "b1", 1000, "alpha")] },
+    });
+    const drill = newDrill(source);
+    const sessions = [revised("s-a"), revised("s-b")];
+    const drilled = await drill.pools(poolsInput(sessions, "alpha"));
+    const cached = await drill.pools(poolsInput(sessions, "alpha"));
+    const swept = await drill.deep({
+      sessions,
+      query: parseQuery("alpha"),
+      charsPerQuery: 1_000_000,
+    });
+    for (const out of [drilled, cached, swept]) {
+      expect(out.targets[0]).toMatchObject({ sessionId: "s-a", cutMessages: ["a2"] });
+      expect(out.targets[1]).not.toHaveProperty("cutMessages");
+    }
+  });
+
   it("flags cached, with the same counts and stop, when the cache held every page and lookup", async () => {
     const graph: Graph = {
       messagesBySession: {

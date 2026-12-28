@@ -193,9 +193,11 @@ Every tool keeps its result within what OpenCode passes to the model whole, whic
 
 ### `recall`
 
-Searches session titles, messages, reasoning, the commands tools ran and the tool outputs of the sessions it drills into. It searches every project by default, or one project or session with `scope`. `match` picks `literal` (the default, a case-insensitive substring), `smart` or `fuzzy` (BM25 ranking through [MiniSearch](https://github.com/lucaong/minisearch), forgiving of typos and of separators such as `rate-limit` against `rateLimit`) or `regex`. Other arguments filter by `type`, `role`, `authorship`, `toolName`, time bounds such as `since` and `until`, directory or project. `group: "session"` returns one result per session, `expand` inlines context around the top hits and `deep: true` sweeps tool outputs in a scoped set of sessions ([Deep mode](#deep-mode)).
+Searches session titles, messages, reasoning, the commands tools ran and the tool outputs of the sessions it drills into. It searches every project by default, or one project or session with `scope`. Project scope covers every session of the same OpenCode project, including the ones in worktrees elsewhere on disk or in a folder the project has since moved from. `match` picks `literal` (the default, a case-insensitive substring), `smart` or `fuzzy` (BM25 ranking through [MiniSearch](https://github.com/lucaong/minisearch), forgiving of typos and of separators such as `rate-limit` against `rateLimit`) or `regex`. Other arguments filter by `type`, `role`, `authorship`, `toolName`, time bounds such as `since` and `until`, directory or project. `group: "session"` returns one result per session, `expand` inlines context around the top hits and `deep: true` sweeps tool outputs in a scoped set of sessions ([Deep mode](#deep-mode)).
 
-Project and global searches leave out the current session unless you pass `excludeCurrentSession: false`. `excludeFamily: true` also leaves out the current session's parent, siblings and subagents. `authorship: "human"` keeps only what a person typed, since `role: "user"` also covers prompts an orchestrating agent wrote for its subagents and text the host injected. Each result explains its match in `why`. The response's `coverage` reports what the search read and skipped.
+Project and global searches leave out the current session unless you pass `excludeCurrentSession: false`. `excludeFamily: true` also leaves out the current session's parent, siblings and subagents. `authorship: "human"` keeps only what a person typed, since `role: "user"` also covers prompts an orchestrating agent wrote for its subagents and text the host injected. A message another session sent into a top-level session looks the same as a typed one, so it is kept too. Each result explains its match in `why`. The response's `coverage` reports what the search read and skipped.
+
+When a `literal` or `regex` search returns fewer results than you asked for and left history unread, the response says so in `incomplete`. Its `reason` says what was read and its `action` how to read on, usually by adding the arguments in its `example` to the same call. An empty result proves that the text is not in scope only when it comes without `incomplete`, without a `nextCursor` and without a warning about history that was not searched, such as sessions that failed to load or have yet to be indexed.
 
 ```
 recall({ query: "rate limit", match: "smart", group: "session" })
@@ -211,7 +213,7 @@ Returns the full content of one message with all its parts. Tool outputs come ba
 
 ### `recall_context`
 
-Returns the messages around one message, to show what was asked before a match and what happened after it. Pass `window` for a symmetric window, or `before` and `after`. `hasMoreBefore` and `hasMoreAfter` mark the session's ends. Built from bounded pages, the window stays cheap on a huge session.
+Returns the messages around one message, to show what was asked before a match and what happened after it. Pass `window` for a symmetric window, or `before` and `after`. `hasMoreBefore` and `hasMoreAfter` mark the session's ends. Built from bounded pages, the window stays cheap on a huge session. On v1 it reaches only the newest 200 messages of a session. `recall_get` still opens an older one by its id.
 
 ```
 recall_context({ sessionID: "ses_abc", messageID: "msg_def", before: 1, after: 5 })
@@ -238,21 +240,21 @@ recall_sessions({ parentID: "current" })
 
 Compaction in OpenCode doesn't delete anything. Tool outputs are swapped for placeholder text in the model's context and messages before a compaction boundary are skipped when the context is rebuilt, but the original rows stay in the database. The plugin reads them back through the OpenCode SDK on v1 and from `opencode.db`, read-only, on v2.
 
-Retrieval is bounded and precision-first. A search ranks sessions from a small index and then reads only the top few, in bounded pages, so it never pulls a whole session into memory. It does not read everything in scope. Each response's `coverage` says how many sessions it read, where it stopped in each one and what it skipped. A miss can then be told apart from an absence.
+Retrieval is bounded and precision-first. A search ranks sessions from a small index and then reads only the top few, in bounded pages, so it never pulls a whole session into memory. It does not read everything in scope. Each response's `coverage` says how many sessions it read, where it stopped in each one and what it skipped. A `literal` or `regex` search that comes back short also says in `incomplete` what it left unread, so a miss can be told apart from an absence.
 
 ### Cards and the slim index
 
 Every query starts from the store, without reading any history. One card per session holds its title, a summary head, the distinctive identifiers, paths and commands it used, the files and tools it touched and its error signatures. A query ranks the cards with BM25, exact code-token hits and a recency prior to pick a shortlist of sessions. `recall_sessions`, `autoRecall` and `compactionRecall` read the cards directly.
 
-The slim full-text index is an FTS5 table over conversation text, reasoning, tool-input commands and titles. It leaves out tool outputs, which make up most of the history and most of its noise. It catches a rare identifier or error string a card dropped and adds that session to the shortlist.
+The slim full-text index is an FTS5 table over conversation text, reasoning, tool-input commands and titles. It leaves out tool outputs, which make up most of the history and most of its noise. It catches a rare identifier or error string a card dropped and adds that session to the shortlist. A `literal` search looks its text up in this index as well. So does a `regex` that only lists alternatives, such as `ECONNREFUSED|ETIMEDOUT`. The sessions whose indexed text holds it take up to two thirds of the shortlist, ahead of the ones that only rank well.
 
 ### Bounded drill
 
-For the shortlisted sessions (12 by default, set by `drillSessions`), the plugin reads bounded pages, caps each part as it arrives and ranks the results under per-session and per-query character budgets. The drilled sessions' tool outputs are searched here. Ranking is BM25 plus boosts for exact phrases, code tokens such as `deploy.yaml`, reasoning, error text and user messages, with penalties for skill payloads and file reads. If `smart` or `fuzzy` finds nothing, `recall` retries as a literal scan over the same sessions.
+For the shortlisted sessions (12 by default, set by `drillSessions`), the plugin reads bounded pages, caps each part as it arrives and ranks the results under per-session and per-query character budgets. It leaves a session early once its pages stop matching the query. A `literal` or `regex` search of sessions you name reads on to the end of each one or its budget instead, starting with the messages the index points at. The drilled sessions' tool outputs are searched here. Ranking is BM25 plus boosts for exact phrases, code tokens such as `deploy.yaml`, reasoning, error text and user messages, with penalties for skill payloads and file reads. If `smart` or `fuzzy` finds nothing, `recall` retries as a literal scan over the same sessions.
 
 ### Deep mode
 
-The drill cannot find a needle that exists only in a tool output of a session nothing else points at. `deep: true` sweeps every part of a scoped set of sessions, outputs included. It needs a scope, which is either a `sessions` list or a lower time bound with a project or directory filter. A global unscoped sweep is rejected. It runs under character and wall-clock budgets. When a budget stops it, the response returns a `nextCursor` to pass back as `deepCursor`.
+The drill cannot find a needle that exists only in a tool output of a session nothing else points at. `deep: true` sweeps every part of a scoped set of sessions, outputs included. It needs a scope, which is either a `sessions` list or a lower time bound with a project or directory filter. A global unscoped sweep is rejected. It runs under character and wall-clock budgets. When a budget stops it, the response returns a `nextCursor` to pass back as `deepCursor`. The cursor names up to 200 of the sessions left and a warning counts any beyond those.
 
 ### The derived store
 

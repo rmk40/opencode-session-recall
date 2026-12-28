@@ -30,7 +30,8 @@ const SDK_IMPORT =
 const out = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
   encoding: "utf8",
 });
-const [pack] = JSON.parse(out);
+// A list of packs up to npm 11, an object keyed by package name from npm 12.
+const [pack] = Object.values(JSON.parse(out));
 const paths = pack.files.map((file) => file.path);
 const problems = [];
 

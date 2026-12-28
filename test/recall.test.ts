@@ -2787,7 +2787,7 @@ describe("recall drill accounting", () => {
     );
     const limits: Limits = { ...TEST_LIMITS, drillPageMessages: 1 };
     const recall = await recallTool(h, true, limits);
-    const query = { query: "quillwort", scope: "project", sessionID: "s-anchor" };
+    const query = { query: "quillwort", match: "smart", scope: "project", sessionID: "s-anchor" };
 
     const first = (await runTool<SearchOutput>(recall, query)).coverage?.sessionStops;
     const second = (await runTool<SearchOutput>(recall, query)).coverage?.sessionStops;

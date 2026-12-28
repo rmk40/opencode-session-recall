@@ -57,7 +57,13 @@ import { cosineSimilarity } from "./semantic/similarity.js";
 import { clamp01, bm25SearchPausing, type Bm25Hit } from "./bm25.js";
 import { yieldOnBudget } from "./yield.js";
 import { smartSnippet, truncatePreservingMatch } from "./snippet.js";
-import { compileRegex, regexFirstIndex, regexSnippet } from "./regex.js";
+import {
+  compileRegex,
+  regexFirstIndex,
+  regexSnippet,
+  regexTexts,
+  type MatchDeadline,
+} from "./regex.js";
 import { classifyQuery } from "./route.js";
 import type { CardsRuntime, CardHit, CardFilters, CardRankFilters, RankStats } from "./cards.js";
 import { createCardDrill } from "./card-drill.js";
@@ -70,7 +76,15 @@ import {
   type DrilledPool,
   type TimeWindow,
 } from "./drill.js";
-import { buildMatch, retryOnBusy, type ReadStore, type FtsHit, type Card } from "./store.js";
+import {
+  buildMatch,
+  retryOnBusy,
+  type Card,
+  type ExactHits,
+  type FtsHit,
+  type ReadStore,
+} from "./store.js";
+import { callerProject } from "./project.js";
 import type { FetchGate } from "./fetch-gate.js";
 import { fetchMessageWindow, type FetchRunner } from "./fetch-window.js";
 import type { HistoryMessage } from "./history/model.js";
@@ -202,6 +216,10 @@ const MAX_NEAR_MISSES = 3;
 /** Hard cap on how many targets a resumed deep cursor may reconstitute, so an
  *  untrusted cursor cannot inflate the swept set beyond a sane bound. */
 const MAX_RESUME_TARGETS = 500;
+/** Sessions the cursor of an unfinished deep sweep names at most. It is part of
+ *  the output, which a longer one would leave no room for results, and the
+ *  caller passes it back whole. */
+const MAX_CURSOR_TARGETS = 200;
 /** Hard cap on the explicit `sessions` shortlist (schema max + defensive clamp
  *  for the Zod-bypass host path). Matches the default session-list page size;
  *  it also bounds the uncarded metadata-probe fan-out on the deep path. */
@@ -209,6 +227,16 @@ const MAX_SHORTLIST_SESSIONS = 100;
 /** Uncarded metadata probes run in parallel chunks of this size, so a long
  *  shortlist neither serializes every probe nor floods the fetch gate. */
 const PROBE_CHUNK = 4;
+/** The share of the drill slots an exact search gives first to sessions whose
+ *  indexed text holds what it looks for. The rest go to the best-ranked cards,
+ *  since the text may be in tool output, which the index leaves out. */
+const EXACT_DRILL_SHARE = 2 / 3;
+/** Matching messages an exact search fetches first over all its sessions, when a
+ *  filter the index can't apply may reject some. Without one it fetches as many
+ *  as the results asked for. */
+const EXACT_ROWS = 100;
+/** The ones it fetches at least of each session that has them. */
+const EXACT_ROWS_PER_SESSION = 5;
 const EXPANSION_TRUNCATED = "\n[truncated by recall expansion]";
 
 type ExpandMode = "none" | "context" | "message";
@@ -612,13 +640,17 @@ function sameProjectOrWorktree(
   return sessionDir === normalizedWorktree || sessionDir.startsWith(`${normalizedWorktree}/`);
 }
 
+/** `projectID` is the opencode project whose sessions count as "project"
+ *  wherever their folder is (see {@link callerProject}). */
 function classifyDirectoryRelevance(
   session: SessionMetaInternal,
   directory: string | undefined,
   worktree: string | undefined,
+  projectID: string | undefined,
 ): DirectoryRelevance {
   if (!directory) return "unknown";
   if (directoryMatches(session.directory, directory)) return "exact";
+  if (projectID !== undefined && session.projectID === projectID) return "project";
   if (sameProjectOrWorktree(session, worktree)) return "project";
   return "global";
 }
@@ -876,6 +908,7 @@ function regexScanCandidates(
   width: number | undefined,
   emitAuthorship: boolean,
   now: number,
+  deadline: MatchDeadline,
 ): { results: SearchResult[]; total: number } {
   const results: SearchResult[] = [];
   let total = 0;
@@ -884,7 +917,7 @@ function regexScanCandidates(
     if (results.length >= limit) break;
     let matched = false;
     for (const field of candidate.fieldTexts) {
-      const matchIndex = regexFirstIndex(re, field.text);
+      const matchIndex = regexFirstIndex(re, field.text, deadline);
       if (matchIndex === -1) continue;
       if (matched) continue;
       matched = true;
@@ -1632,7 +1665,7 @@ export function capFamilySlots(
   return kept;
 }
 
-/** Safety cap on messages fetched while locating one hit's context window. */
+/** Safety cap on messages fetched for one hit's context window. */
 const MAX_EXPAND_CONTEXT_FETCH = 200;
 
 async function expandSearchResults(
@@ -1666,8 +1699,8 @@ async function expandSearchResults(
 
   // Bounded, per-hit fetches only — never an unpaginated whole-session load.
   // `message` mode is a single `session.message` point fetch; `context` mode is
-  // a bounded newest-first window around the hit. Everything routes through the
-  // shared gate so it counts against the same concurrency budget as the drill.
+  // a bounded window around the hit. Everything routes through the shared gate
+  // so it counts against the same concurrency budget as the drill.
   const runner: FetchRunner = (fn) => gate.runQuery(fn);
   const pageMessages = Math.min(
     limits.maxMessages,
@@ -1723,7 +1756,10 @@ async function expandSearchResults(
       warnings.push(`Expansion could not load session ${result.sessionID}: ${win.loadError}.`);
       continue;
     }
-    if (win.centerIndex === -1) continue;
+    if (win.missing !== undefined) {
+      warnings.push(`Expansion skipped result ${resultIndex + 1}: ${win.missing}.`);
+      continue;
+    }
 
     // Apply the per-call context-message budget, trimming symmetrically around
     // the center (mirrors the previous allowedCount logic).
@@ -1915,6 +1951,9 @@ export function buildSuggestions(input: {
   /** The normalized authorship buckets, when the caller narrowed them. Absent
    *  for the default `"any"`, so the hint below cannot fire on a plain query. */
   authorship?: Authorship[];
+  /** The output says the search is incomplete (see `SearchOutput.incomplete`):
+   *  advice that reads its result as an absence is left out. */
+  incomplete?: boolean;
 }): SearchSuggestion[] | undefined {
   // Suggestions are ranked before the MAX_SUGGESTIONS slice so the required
   // guidance (exact code tokens, shortlisted-but-unranked sessions) cannot be
@@ -2045,8 +2084,14 @@ export function buildSuggestions(input: {
   }
 
   // Suppressed under a stale window: broadening the match cannot recover
-  // sessions the index has not seen.
-  if (input.results.length === 0 && input.matchMode === "literal" && !staleWindow) {
+  // sessions the index has not seen. Nor can it recover text an incomplete
+  // search has yet to read.
+  if (
+    input.results.length === 0 &&
+    input.matchMode === "literal" &&
+    !staleWindow &&
+    !input.incomplete
+  ) {
     add(0, {
       reason: "Literal search found no hits.",
       action: 'Try match:"smart" or match:"fuzzy" for typos and naming variants.',
@@ -2083,14 +2128,19 @@ export function buildSuggestions(input: {
   }
 
   // Suppressed under a stale window: "remove narrowing filters" misdiagnoses
-  // an indexing gap as over-filtering.
-  if (input.results.length === 0 && input.coverage.sessionsSearched <= 4 && !staleWindow) {
+  // an indexing gap as over-filtering, and likewise sessions left unread.
+  if (
+    input.results.length === 0 &&
+    input.coverage.sessionsSearched <= 4 &&
+    !staleWindow &&
+    !input.incomplete
+  ) {
     const count = input.coverage.sessionsSearched;
     const noun = count === 1 ? "session" : "sessions";
     const verb = count === 1 ? "was" : "were";
     add(0, {
       reason: `Only ${count} ${noun} ${verb} searched.`,
-      action: "Remove narrowing filters or increase the sessions limit.",
+      action: "Remove narrowing filters to search more sessions.",
     });
   }
 
@@ -2162,8 +2212,22 @@ export function buildSuggestions(input: {
 function buildNearMisses(
   results: SearchResult[],
   searched: Array<{ id: string; title: string; directory: string }>,
+  /** How far each session was read; undefined when only cards were. */
+  targets: readonly DrillTargetStats[] | undefined,
 ): NearMiss[] | undefined {
   if (results.length > 0) return undefined;
+  const read = new Map(targets?.map((target) => [target.sessionId, target]));
+  const reasonFor = (id: string): string => {
+    if (!targets) return "Only its card (title and first request) was searched.";
+    const target = read.get(id);
+    if (target && target.stop !== "end") {
+      return `Only ${target.fetched} of its messages ${target.fetched === 1 ? "was" : "were"} read, and none matched.`;
+    }
+    const cut = target?.cutMessages?.length ?? 0;
+    return cut > 0
+      ? `It was read except for the rest of ${plural(cut, "message")} too large to read whole, and nothing matched.`
+      : "Everything in it that the filters keep was read, and nothing matched.";
+  };
   const misses = searched
     .filter((session) => session.title || session.directory)
     .slice(0, MAX_NEAR_MISSES)
@@ -2171,9 +2235,114 @@ function buildNearMisses(
       sessionID: session.id,
       title: session.title || undefined,
       directory: session.directory || undefined,
-      reason: "Session was searched but no searchable part matched the query.",
+      reason: reasonFor(session.id),
     }));
   return misses.length > 0 ? misses : undefined;
+}
+
+/** What an exact (literal or regex) search was about, for
+ *  {@link incompleteSearch}. */
+export type ExactScope =
+  /** The sessions the caller named; `unopened` are those no slot was left for. */
+  | { kind: "named"; unopened: readonly string[] }
+  | {
+      kind: "open";
+      /** The sessions the search's filters keep. */
+      inScope: readonly string[];
+      /** Those the index finds the text in. */
+      matching: readonly string[];
+      /** Those with more such messages than were looked up. */
+      heldBack: readonly string[];
+      /** The search keeps only some authors' text, which the index can't tell
+       *  apart, so a session in `matching` may match by another's. */
+      byAuthor: boolean;
+      /** Every row the index lists for the text was tested. */
+      indexTested: boolean;
+      /** What a deep sweep needs added to this search's arguments, and the
+       *  part of the scope it then covers when that is not all of it. Absent
+       *  when no sweep can cover any. */
+      deep?: { args: Record<string, unknown>; covers?: string };
+    };
+
+/**
+ * What an exact search that came back short left unread, and the call that
+ * reads on; undefined when it read everything in its scope. Exported for
+ * direct unit tests.
+ */
+export function incompleteSearch(
+  scope: ExactScope,
+  targets: readonly DrillTargetStats[],
+): SearchSuggestion | undefined {
+  // A session that failed to load is reported as a load error instead.
+  const inPart = targets.filter((target) => target.stop !== "end" && target.stop !== "loadError");
+  const partIds = inPart.map((target) => target.sessionId);
+  if (scope.kind === "named") {
+    const left = [...partIds, ...scope.unopened];
+    if (left.length === 0) return undefined;
+    const named = targets.length + scope.unopened.length;
+    if (named === 1) {
+      return {
+        reason: `Reading stopped after ${plural(inPart[0]?.fetched ?? 0, "message")} of this session, newest first, so older ones may still hold the text.`,
+        action: "Repeat the search with deep:true to read the rest.",
+        example: { sessionID: left[0], deep: true },
+      };
+    }
+    const full = targets.filter((target) => target.stop === "end").length;
+    return {
+      reason: `${full} of ${named} sessions ${full === 1 ? "was" : "were"} read in full. The rest may still hold the text.`,
+      action: "Repeat the search with deep:true for the sessions left.",
+      example: { sessions: left.slice(0, MAX_SHORTLIST_SESSIONS), deep: true },
+    };
+  }
+
+  // A budget can end the drill before a session it was to open.
+  const opened = new Set(
+    targets
+      .filter(
+        (target) => target.fetched > 0 || target.stop === "end" || target.stop === "loadError",
+      )
+      .map((target) => target.sessionId),
+  );
+  const unopened = scope.inScope.filter((id) => !opened.has(id)).length;
+  const reach =
+    unopened > 0
+      ? `Opened ${opened.size} of the ${opened.size + unopened} sessions in scope.`
+      : "Every session in scope was opened.";
+  const indexed = scope.matching.filter((id) => !opened.has(id));
+  if (indexed.length > 0) {
+    return {
+      reason: `${reach} The index finds this text in ${indexed.length} more${scope.byAuthor ? ", though it does not say who wrote it there" : ""}.`,
+      action: "Search them by name.",
+      example: { sessions: indexed.slice(0, MAX_SHORTLIST_SESSIONS) },
+    };
+  }
+  const heldBack = partIds.filter((id) => scope.heldBack.includes(id));
+  if (heldBack.length > 0) {
+    return {
+      reason: `${reach} In ${heldBack.length} of them the index finds more matches than were looked up, and reading stopped before the end.`,
+      action: `Repeat the search with deep:true for ${heldBack.length === 1 ? "that session" : "those sessions"}.`,
+      example: { sessions: heldBack, deep: true },
+    };
+  }
+  if (unopened > 0) {
+    const { deep } = scope;
+    const sweep = !deep
+      ? "."
+      : deep.covers === undefined
+        ? ", or repeat the search with deep:true to sweep them all."
+        : `, or sweep a project and time range with deep:true. The example covers only ${deep.covers}.`;
+    return {
+      reason: `${reach}${scope.indexTested ? " The index finds the text in no other, but it looks up whole words and leaves out tool output and the ends of long texts." : ""}`,
+      action: `Name the sessions to search with sessions:[...]${sweep}`,
+      ...(deep && { example: deep.args }),
+    };
+  }
+  if (inPart.length === 0) return undefined;
+  return {
+    reason: `Every session in scope was opened, but ${inPart.length} of the ${targets.length} only in part.`,
+    action: "Repeat the search with deep:true for those sessions.",
+    example: { sessions: partIds, deep: true },
+  };
 }
 
 function attachCommonOutput<T extends SearchOutput>(
@@ -2181,6 +2350,8 @@ function attachCommonOutput<T extends SearchOutput>(
   input: {
     final: SearchResult[];
     searchedSessions: Array<{ id: string; title: string; directory: string }>;
+    /** See {@link buildNearMisses}. */
+    targets: readonly DrillTargetStats[] | undefined;
     coverage: SearchCoverage;
     warnings: string[];
     directory?: string;
@@ -2222,9 +2393,10 @@ function attachCommonOutput<T extends SearchOutput>(
     shortlistIDs: input.shortlistIDs,
     ...(input.after != null && { after: input.after }),
     ...(input.authorship && { authorship: input.authorship }),
+    incomplete: out.incomplete !== undefined,
   });
   if (suggestions) out.suggestions = suggestions;
-  const nearMisses = buildNearMisses(input.final, input.searchedSessions);
+  const nearMisses = buildNearMisses(input.final, input.searchedSessions, input.targets);
   if (nearMisses) out.nearMisses = nearMisses;
   return out;
 }
@@ -2602,7 +2774,7 @@ First call: for broad discovery use match:"smart", group:"session", ${mode ? 'sc
 
 If memory exists, store only durable findings: preferences, project decisions, reusable root causes, environment facts, behavior corrections, or repeatable success/failure. Do not store ephemeral details, one-off commands, transient errors, or implementation minutiae.
 
-Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (invalid pattern errors). Smart/fuzzy include score/matchedTerms and fall back to literal. Results are snippets; use recall_get/context for full content. coverage reports what was searched; coverage.loadErrors reports partial session-load failures. A trimmed result continues with cursor: continuation (same arguments); for a deep sweep that re-runs the sweep, which may differ and need a fresh search.${mode ? '\n\nEphemeral mode is configured: no persistent content index (coverage.cards full:0/storeRecency:0 is the configured state, not an empty history). Ranking is metadata-quality; for content recall rely on drilled results, deep sweeps, or name sessions via sessions:[...]. The default scope in this mode is "project" (not global): limitedBy:["scope"] on defaulted queries is configured behavior, and an explicit scope:"global" always works.' : ""}`,
+Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (invalid pattern errors). Smart/fuzzy include score/matchedTerms and fall back to literal. Results are snippets; use recall_get/context for full content. A literal or regex result with incomplete left history unread: before you conclude that something never happened, read on as that field says. coverage reports what was searched; coverage.loadErrors reports partial session-load failures. A trimmed result continues with cursor: continuation (same arguments); for a deep sweep that re-runs the sweep, which may differ and need a fresh search.${mode ? '\n\nEphemeral mode is configured: no persistent content index (coverage.cards full:0/storeRecency:0 is the configured state, not an empty history). Ranking is metadata-quality; for content recall rely on drilled results, deep sweeps, or name sessions via sessions:[...]. The default scope in this mode is "project" (not global): limitedBy:["scope"] on defaulted queries is configured behavior, and an explicit scope:"global" always works.' : ""}`,
     args: {
       query: tool.schema.string().min(1).describe("Search text"),
       // Ephemeral mode deliberately uses `.optional()` with NO schema default:
@@ -2659,7 +2831,9 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
         ),
       sessionLimit: atMost(tool.schema.number().min(1), limits.maxSessions)
         .optional()
-        .describe("Max sessions to drill (caps drill fan-out)"),
+        .describe(
+          `Most sessions to open (default ${limits.drillSessions}, which it can only lower)`,
+        ),
       sessions: tool.schema
         .array(tool.schema.string())
         .max(MAX_SHORTLIST_SESSIONS)
@@ -3214,6 +3388,53 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
         const directoryFilter = directory ?? projectString;
         const bucketDirectory = directoryFilter ?? (projectScope ? callerDirectory : undefined);
 
+        /** A search for exact text, whose result says what was found where it
+         *  looked, so what it left unread matters. */
+        const exactMode = matchMode === "literal" || matchMode === "regex";
+        /** The texts the slim index can be asked for word for word: the query,
+         *  or the alternatives of a pattern that is nothing else. */
+        const exactTexts =
+          matchMode === "literal" ? [args.query] : regex ? regexTexts(args.query) : [];
+        const queryLower = args.query.toLowerCase();
+        const holdsQuery = (text: string): boolean =>
+          regex ? regexFirstIndex(regex, text) !== -1 : text.toLowerCase().includes(queryLower);
+        const onlyPrompts =
+          authorshipFilter !== undefined &&
+          [...authorshipFilter].every((author) => author === "human" || author === "delegated");
+        /** The slim-index row classes the filters can keep (all without any).
+         *  A row does not say who wrote it, so a search for what users or
+         *  orchestrating agents wrote takes every text row and no other. */
+        const rowClasses =
+          toolName || partType === "tool"
+            ? ["tool-input"]
+            : partType === "reasoning"
+              ? ["reasoning"]
+              : partType === "text" || role === "user" || onlyPrompts
+                ? ["human-text"]
+                : undefined;
+        /** The indexed rows that hold the text an exact search looks for: in
+         *  the `sessions` named, or in any session by its `texts`. */
+        const rowsHolding = async (
+          where: { texts: string[] } | { sessions: string[] },
+        ): Promise<ExactHits | undefined> => {
+          const lookup = store;
+          if (!lookup) return undefined;
+          return retryOnBusy(() =>
+            lookup.exactSearchPausing(
+              {
+                ...where,
+                matches: holdsQuery,
+                // One more than it can fetch, to know when some are left.
+                perSession: Math.max(EXACT_ROWS, resultsArg) + 1,
+                ...(after != null && { after }),
+                ...(before != null && { before }),
+                ...(rowClasses && { classes: rowClasses }),
+              },
+              pause,
+            ),
+          );
+        };
+
         // ── Deep-mode scope gate + cursor decode ──
         // Deep is the only path that sweeps tool OUTPUTS across sessions, so it
         // demands explicit scope by construction: a `sessions` shortlist, a valid
@@ -3263,6 +3484,18 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
         // after a short wait.
         await retryOnBusy(() => cards.ready());
 
+        /** The opencode project whose sessions project scope covers. A
+         *  directory filter names folders instead. */
+        const projectID =
+          projectScope && !directoryFilter
+            ? await callerProject(
+                source,
+                currentSessionID,
+                currentSessionID ? cards.get(currentSessionID) : undefined,
+                (fn) => gate.runQuery(fn),
+              )
+            : undefined;
+
         /** The current session's family (itself, its parent, siblings and
          *  subagents) from the card map, read once and only when needed. */
         let familyMemo: Set<string> | undefined;
@@ -3309,8 +3542,11 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
         });
         const relevanceOf = (card: Card): DirectoryRelevance =>
           bucketDirectory
-            ? classifyDirectoryRelevance(cardMeta(card), bucketDirectory, callerWorktree)
+            ? classifyDirectoryRelevance(cardMeta(card), bucketDirectory, callerWorktree, projectID)
             : "unknown";
+        const titleLower = title?.toLowerCase();
+        const passesTitle = (card: Card): boolean =>
+          titleLower === undefined || card.title.toLowerCase().includes(titleLower);
 
         const relevanceBySession = new Map<string, DirectoryRelevance>();
         const searchedMeta = new Map<string, { id: string; title: string; directory: string }>();
@@ -3340,6 +3576,44 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
         let familyIndexed = new Set<string>();
         /** Excluded sessions that matched, measured by tier-1 ranking. */
         let excludedMatches: ExcludedMatches | undefined;
+        /** The rows of {@link ftsBySession} hold the text an exact search looks
+         *  for, so the drill fetches them before anything else. */
+        let hitsFirst = false;
+        /** Sessions with more such messages in the index than it fetches. */
+        const heldBack = new Set<string>();
+        const fetchFirst = (hits: readonly FtsHit[], opened: Iterable<string>): void => {
+          const rows = new Map([...opened].map((id) => [id, [] as FtsHit[]]));
+          for (const hit of hits) rows.get(hit.sessionId)?.push(hit);
+          // The index can't tell who wrote a row or which tool ran, so those
+          // filters may reject rows it lists.
+          let wanted =
+            role !== "all" || authorshipActive || toolName !== undefined ? EXACT_ROWS : resultsArg;
+          // The sessions with the fewest rows go first: what they leave of
+          // their share goes to the others.
+          const holders = [...rows]
+            .filter(([, listed]) => listed.length > 0)
+            .sort((a, b) => a[1].length - b[1].length);
+          ftsBySession = new Map();
+          for (const [i, [id, listed]] of holders.entries()) {
+            const messages = [...new Map(listed.map((hit) => [hit.messageId, hit])).values()];
+            const share = Math.max(
+              EXACT_ROWS_PER_SESSION,
+              Math.ceil(wanted / (holders.length - i)),
+            );
+            if (messages.length > share) heldBack.add(id);
+            const taken = messages.slice(0, share);
+            wanted = Math.max(0, wanted - taken.length);
+            // A neighbor is context for ranking, which exact text needs none of.
+            const alone = { prevMessageId: null, nextMessageId: null };
+            ftsBySession.set(
+              id,
+              taken.map((hit) => ({ ...hit, ...alone })),
+            );
+          }
+          hitsFirst = true;
+        };
+        /** What an exact search was about, asked once its results are known. */
+        let exactScope: ((results: readonly SearchResult[]) => ExactScope) | undefined;
         /** Sessions the authorship root-only restriction removed from selection,
          *  across BOTH selection paths (card ranking and the FTS admission
          *  chain). Kept as ids so the two paths cannot double-count the same
@@ -3374,12 +3648,12 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           };
         };
 
-        /** Build a target for an id — from its facade card when known, else a
-         *  minimal blank target. Callers: the deep-resume path (facade-carded
-         *  ids reconstituted from a cursor) and the deep singleTarget sweep.
-         *  Uncarded shortlist ids do NOT come through here — they go through
-         *  `resolveUncarded`, which probes live metadata (worker exclusion,
-         *  time bounds, real title/directory). */
+        /** Build a target for a carded id — from its facade card, or a minimal
+         *  blank target when that is gone by now. Callers: the deep-resume path
+         *  (facade-carded ids reconstituted from a cursor) and the deep
+         *  singleTarget sweep. Uncarded ids do NOT come through here — they go
+         *  through `resolveUncarded`, which probes live metadata (worker
+         *  exclusion, time bounds, real title/directory, parentage). */
         const targetFor = (id: string): DrillTarget => {
           const card = cards.get(id);
           if (card) return registerTarget(card, relevanceOf(card));
@@ -3596,6 +3870,21 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
         if (scope === "session" && !singleTarget) {
           return fail("No sessionID provided and no current session available");
         }
+        /** The caller said which sessions to search. */
+        const namesSessions = singleTarget !== undefined || explicitSessions.length > 0;
+
+        /** How many of the `available` sessions a search may open:
+         *  `sessionLimit`, within the drill fan-out it cannot raise. */
+        const drillCap = (available: number): number => {
+          const most = Math.max(1, limits.drillSessions);
+          if (requestedSessions === undefined) return most;
+          if (requestedSessions > most && available > most) {
+            normalized.warnings.push(
+              `sessionLimit:${requestedSessions} was lowered to ${most}, the most sessions one search opens. To read more, pass sessions:[...] with deep:true.`,
+            );
+          }
+          return Math.min(requestedSessions, most);
+        };
 
         if (!deepMode && singleTarget) {
           let sTitle = "";
@@ -3632,6 +3921,11 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           relevanceBySession.set(singleTarget, "unknown");
           searchedMeta.set(singleTarget, { id: singleTarget, title: sTitle, directory: sDir });
           sessionsEligible = 1;
+          if (exactMode) {
+            const held = await rowsHolding({ sessions: [singleTarget] });
+            fetchFirst(held?.hits ?? [], [singleTarget]);
+          }
+          exactScope = () => ({ kind: "named", unopened: [] });
           if (sessionID) pushUnique(normalized.limitedBy, "sessionID");
           else pushUnique(normalized.limitedBy, "scope");
         } else if (deepMode) {
@@ -3700,7 +3994,10 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           } else if (explicitSessions.length > 0) {
             const named = dropNamedExcluded(explicitSessions);
             const namedSet = new Set(named);
-            const scoped = cards.list(timeFilters).filter((card) => namedSet.has(card.sessionId));
+            const scoped = cards
+              .list(timeFilters)
+              .filter((card) => namedSet.has(card.sessionId) && passesTitle(card));
+            if (title) pushUnique(normalized.limitedBy, "title");
             drillTargets = scoped
               .filter((card) => card.sessionId !== excludeSessionID)
               .map((card) => registerTarget(card, relevanceOf(card)));
@@ -3723,10 +4020,16 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
             }
           } else if (singleTarget) {
             // Explicit sessionID / scope:"session" → sweep exactly that session.
-            if (singleTarget !== excludeSessionID) drillTargets = [targetFor(singleTarget)];
+            if (singleTarget !== excludeSessionID) {
+              drillTargets = cards.get(singleTarget)
+                ? [targetFor(singleTarget)]
+                : (await resolveUncarded([singleTarget], 1)).resolved.map((r) => r.target);
+            }
           } else {
             // since + project/directory constraint (validated by the scope gate).
+            if (title) pushUnique(normalized.limitedBy, "title");
             const scoped = cards.list({ ...timeFilters, ...exclusionFilter() }).filter((card) => {
+              if (!passesTitle(card)) return false;
               const rel = relevanceOf(card);
               return directoryFilter ? rel === "exact" : rel === "exact" || rel === "project";
             });
@@ -3746,18 +4049,11 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           if (before != null) timeFilters.until = before;
           const named = dropNamedExcluded(explicitSessions);
           const wanted = new Set(named);
-          let scopedCards = cards.list(timeFilters).filter((card) => wanted.has(card.sessionId));
-          if (title) {
-            const titleLower = title.toLowerCase();
-            scopedCards = scopedCards.filter((card) =>
-              card.title.toLowerCase().includes(titleLower),
-            );
-            pushUnique(normalized.limitedBy, "title");
-          }
-          const cap =
-            requestedSessions != null
-              ? Math.min(requestedSessions, Math.max(1, limits.drillSessions))
-              : Math.max(1, limits.drillSessions);
+          const scopedCards = cards
+            .list(timeFilters)
+            .filter((card) => wanted.has(card.sessionId) && passesTitle(card));
+          if (title) pushUnique(normalized.limitedBy, "title");
+          const openable = scopedCards.filter((card) => card.sessionId !== excludeSessionID);
           // Explicitly named ids the facade snapshot has no card for (young
           // session the distiller has not carded, or carded-so-recently the
           // snapshot is stale) are drilled anyway — the caller named them.
@@ -3767,13 +4063,26 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           // the caller named them explicitly. Carded-but-filtered ids are
           // NOT resurrected (they have metadata and were filtered).
           // Uncarded ids rank last: carded members fill the cap first.
-          const cardedTargets = scopedCards
-            .filter((card) => card.sessionId !== excludeSessionID)
-            .slice(0, cap)
-            .map((card) => registerTarget(card, relevanceOf(card)));
+          const uncarded = await uncardedShortlist(named);
+          const cap = drillCap(openable.length + uncarded.length);
+          let chosen = openable.slice(0, cap);
+          if (exactMode) {
+            const ids = openable.map((card) => card.sessionId);
+            const hits = (await rowsHolding({ sessions: ids }))?.hits ?? [];
+            // The sessions whose indexed text matches come first, since the
+            // others may take the slots or use up the query's budget.
+            const holding = new Set(hits.map((hit) => hit.sessionId));
+            const matching = openable.filter((card) => holding.has(card.sessionId));
+            const others = openable.filter((card) => !holding.has(card.sessionId));
+            chosen = [...matching, ...others].slice(0, cap);
+            fetchFirst(
+              hits,
+              chosen.map((card) => card.sessionId),
+            );
+          }
+          const cardedTargets = chosen.map((card) => registerTarget(card, relevanceOf(card)));
           // Probe lazily: only as many uncarded ids as the cap leaves room for
           // are resolved; the unprobed remainder is reported, not fetched.
-          const uncarded = await uncardedShortlist(named);
           const remaining = Math.max(0, cap - cardedTargets.length);
           const { resolved: uncardedTaken, unprobed } =
             uncarded.length > 0
@@ -3783,6 +4092,12 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
             warnUncarded(uncardedTaken.length, uncardedTaken.filter((r) => !r.verified).length);
           }
           if (unprobed > 0) warnCapDropped(unprobed);
+          const opened = new Set(cardedTargets.map((target) => target.sessionId));
+          const unopened = [
+            ...openable.map((card) => card.sessionId).filter((id) => !opened.has(id)),
+            ...uncarded.slice(uncarded.length - unprobed),
+          ];
+          exactScope = () => ({ kind: "named", unopened });
           drillTargets = [...cardedTargets, ...uncardedTaken.map((r) => r.target)];
           deepSet = new Set(drillTargets.map((t) => t.sessionId));
           sessionsEligible = scopedCards.length + uncardedTaken.length + unprobed;
@@ -3817,13 +4132,6 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           await retryOnBusy(() => cards.ready({ index: true }));
           let cardHits: CardHit[] = cards.rank(queryMeta, cardFilters, rankStats);
           cardsPending = rankStats.pending ?? 0;
-
-          // Hoisted so the authorship skip accounting below applies the exact
-          // same title predicate `eligible` did, instead of over-counting a
-          // child card that the title filter would have removed anyway.
-          const titleLower = title ? title.toLowerCase() : undefined;
-          const passesTitle = (card: Card): boolean =>
-            titleLower === undefined || card.title.toLowerCase().includes(titleLower);
 
           if (title) {
             cardHits = cardHits.filter((hit) => passesTitle(hit.card));
@@ -3884,13 +4192,9 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           // The restriction's coverage entry: cards that would have ranked, and
           // that this query's OTHER selection guards (title, directory
           // bucketing) would also have kept. Counting a card that another
-          // guard would have removed anyway would misattribute the skip.
-          //
-          // The FTS injection below applies the directory guard but NOT `title`
-          // — that path has never gated admission on `title` — so a child it
-          // drops genuinely was in contention there and is counted. The two
-          // paths therefore attribute against their own admission rules, which
-          // is the honest reading; they dedupe into one id set.
+          // guard would have removed anyway would misattribute the skip. The
+          // FTS injection below admits by the same guards; the two paths
+          // dedupe into one id set.
           //
           // Held for later: the count is only meaningful once the shortlist cap
           // is known (see the counterfactual merge below, which fills
@@ -3958,28 +4262,37 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           const strongAnchors = [...queryMeta.codeTokens, ...queryMeta.phrases];
           /** The lookup's rows in its order, kept for the family's preference. */
           let ftsRows: FtsHit[] = [];
+          const exact =
+            exactTexts.length > 0 ? await rowsHolding({ texts: exactTexts }) : undefined;
+          /** The indexed rows that hold the text an exact search looks for. */
+          const holding = exact?.hits ?? [];
           if (store) {
             const lookup = store;
-            const rows = await retryOnBusy(() =>
-              lookup.ftsSearchPausing({ strong: strongAnchors, weak: queryMeta.tokens }, pause),
-            );
-            ftsRows = rows;
-            ftsBySession = new Map<string, FtsHit[]>();
-            for (const row of rows) {
-              const list = ftsBySession.get(row.sessionId);
-              if (list) list.push(row);
-              else ftsBySession.set(row.sessionId, [row]);
+            // Rows that hold the text replace the ones that only share its
+            // words, which an exact search could not return.
+            if (holding.length > 0) {
+              ftsRows = holding;
+            } else {
+              ftsRows = await retryOnBusy(() =>
+                lookup.ftsSearchPausing({ strong: strongAnchors, weak: queryMeta.tokens }, pause),
+              );
+              ftsBySession = new Map<string, FtsHit[]>();
+              for (const row of ftsRows) {
+                const list = ftsBySession.get(row.sessionId);
+                if (list) list.push(row);
+                else ftsBySession.set(row.sessionId, [row]);
+              }
             }
             const ftsExcluded = excludedIds();
             // The cards of the hits the ranked lane missed, read as one step
             // that a lock on the store runs again.
             const ftsCards = await retryOnBusy(() => {
-              const found = new Map<string, Card | undefined>();
-              for (const id of ftsBySession?.keys() ?? []) {
+              const missed = new Map<string, Card | undefined>();
+              for (const id of new Set(ftsRows.map((row) => row.sessionId))) {
                 if (eligibleIdSet.has(id) || id === excludeSessionID) continue;
-                found.set(id, lookup.getCard(id));
+                missed.set(id, lookup.getCard(id));
               }
-              return found;
+              return missed;
             });
             for (const [id, card] of ftsCards) {
               if (!card) continue;
@@ -3990,12 +4303,7 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
               if (after != null && card.timeUpdated < after) continue;
               if (before != null && card.timeCreated > before) continue;
               const relevance = relevanceOf(card);
-              if (bucketDirectory) {
-                if (relevance === "global" && !(directoryFilter && fallback)) continue;
-                if (relevance === "project" && !(projectScope || (directoryFilter && fallback))) {
-                  continue;
-                }
-              }
+              if (!passesTitle(card) || !keptRelevances.has(relevance)) continue;
               // After the guards above, so only a session they would have
               // admitted counts as an excluded match (one the roots-only
               // restriction below would drop anyway does not).
@@ -4031,10 +4339,7 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           }
 
           // Cap the shortlist: caller sessions cap, then the drill fan-out.
-          const cap =
-            requestedSessions != null
-              ? Math.min(requestedSessions, Math.max(1, limits.drillSessions))
-              : Math.max(1, limits.drillSessions);
+          const cap = drillCap(eligibleIds.length + ftsOnly.length);
           const semanticSlots = semanticIds.length > 0 ? limits.semanticSlots : 0;
           if (after == null && before == null) diversityFamily = relatives();
           // The current session's relatives take at most a share of the drill
@@ -4091,9 +4396,26 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
                   familyFound,
                 )
               : ids;
-          const mergedIds = capFamily(
-            mergeShortlist(eligibleIds, ftsOnly, semanticIds, cap, semanticSlots),
+          // The sessions whose indexed text holds what an exact search looks
+          // for lead the shortlist, the ranked ones first: a card ranks a
+          // session on the words it shares with the query, while these are
+          // known to match. A relative's prompt does not count, as above.
+          const leading = new Set(
+            holding
+              .filter((row) => !(diversityFamily.has(row.sessionId) && promptRow(row)))
+              .map((row) => row.sessionId),
           );
+          const withLead = (ranked: string[], merged: string[]): string[] => {
+            const lead = ranked.filter((id) => leading.has(id) && id !== excludeSessionID);
+            const slots = Math.max(1, Math.ceil(cap * EXACT_DRILL_SHARE));
+            return [...new Set([...lead.slice(0, slots), ...merged])].slice(0, cap);
+          };
+          const shortlist = (semantic: string[], slots: number): string[] =>
+            capFamily(
+              withLead(familyRanked, mergeShortlist(eligibleIds, ftsOnly, semantic, cap, slots)),
+            );
+          const mergedIds = shortlist(semanticIds, semanticSlots);
+          if (holding.length > 0) fetchFirst(holding, mergedIds);
 
           // How many child sessions the roots-only restriction cost the
           // shortlist: re-run the real `mergeShortlist` with the dropped
@@ -4117,15 +4439,16 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           //     a restored child can never claim a reserved semantic slot;
           //   - `rank`'s recency near-miss fallback records no skips, so a
           //     zero-signal query attributes nothing.
-          // Only the top `cap` of the ranked restore list can reach a shortlist
-          // of size `cap`, so it is sliced before the merge. That bounds the
-          // MERGE by the cap; collecting and sorting the contenders is still
-          // O(children). Measured on a 4,580-child store with a code-token
-          // query: +0.46ms over an unrestricted rank, against a 50ms budget.
+          // Only the top `cap` of the ranked restore list and the leading ones
+          // can reach a shortlist of size `cap`, so it is cut to those before
+          // the merge. That bounds the MERGE; collecting and sorting the
+          // contenders is still O(children). Measured on a 4,580-child store
+          // with a code-token query: +0.46ms over an unrestricted rank,
+          // against a 50ms budget.
           if (skippedContenders.length > 0 || authorshipFtsDropped.length > 0) {
             const restoredCards = [...skippedContenders]
               .sort((a, b) => b.score - a.score)
-              .slice(0, cap);
+              .filter((s, i) => i < cap || leading.has(s.card.sessionId));
             const rankedRestored = new Set(restoredCards.map((s) => s.card.sessionId));
             const restoredIds = new Set([...rankedRestored, ...authorshipFtsDropped]);
             const counterfactualCardIds = [
@@ -4142,12 +4465,15 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
             // from both lanes is faithful, not merely cheaper.
             const rankedContenders = new Set(skippedContenders.map((s) => s.card.sessionId));
             const counterfactualFts = ftsLaneAll.filter((id) => !rankedContenders.has(id));
-            const counterfactual = mergeShortlist(
-              counterfactualCardIds,
-              counterfactualFts,
-              semanticIds,
-              cap,
-              semanticSlots,
+            const counterfactual = withLead(
+              [...counterfactualCardIds, ...counterfactualFts],
+              mergeShortlist(
+                counterfactualCardIds,
+                counterfactualFts,
+                semanticIds,
+                cap,
+                semanticSlots,
+              ),
             );
             for (const id of counterfactual) {
               if (restoredIds.has(id)) authorshipSkippedIds.add(id);
@@ -4159,9 +4485,7 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           // a lexically-strong card that also scores well semantically is NOT
           // counted, since it would be here regardless.
           if (semanticSlots > 0) {
-            const lexicalOnly = new Set(
-              capFamily(mergeShortlist(eligibleIds, ftsOnly, [], cap, 0)),
-            );
+            const lexicalOnly = new Set(shortlist([], 0));
             semanticReserved = mergedIds.filter((id) => !lexicalOnly.has(id));
           }
           drillTargets = mergedIds
@@ -4191,7 +4515,10 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
             skippedByReason.authorship =
               (skippedByReason.authorship ?? 0) + authorshipSkippedIds.size;
           }
-          const shortlistSkipped = Math.max(0, eligibleIds.length - drillTargets.length);
+          const selected = new Set(drillTargets.map((target) => target.sessionId));
+          const shortlistSkipped = eligibleIds.filter(
+            (id) => id !== excludeSessionID && !selected.has(id),
+          ).length;
           if (requestedSessions != null && sessionsEligible > requestedSessions) {
             pushUnique(normalized.limitedBy, "sessionsLimit");
           }
@@ -4220,6 +4547,57 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
             const current = excludedMatched.has(currentSessionID);
             excludedMatches = { current, relatives: excludedMatched.size - (current ? 1 : 0) };
           }
+          exactScope = (results) => {
+            const kept = cards
+              .list({
+                ...exclusionFilter(),
+                ...(after != null && { since: after }),
+                ...(before != null && { until: before }),
+              })
+              .filter(
+                (card) =>
+                  !(humanOnly && parentageOf(card.parentId) === "child") &&
+                  passesTitle(card) &&
+                  keptRelevances.has(relevanceOf(card)),
+              )
+              .map((card) => card.sessionId);
+            const others = (id: string): boolean => id !== excludeSessionID;
+            const matching = new Set(holding.map((row) => row.sessionId));
+            // One hit is all a session needs where results are sessions.
+            const shown = new Set(isGrouped ? results.map((result) => result.sessionID) : []);
+            const covers = [
+              ...(directoryFilter && fallback ? ["that directory"] : []),
+              ...(!directoryFilter && !projectScope ? ["this project"] : []),
+              ...(after != null
+                ? []
+                : [before == null ? "the last 7 days" : "the 7 days up to your upper bound"]),
+            ];
+            return {
+              kind: "open",
+              inScope: [...new Set([...kept, ...familyRanked])].filter(others),
+              matching: familyRanked.filter((id) => matching.has(id)).filter(others),
+              heldBack: [...heldBack].filter((id) => !shown.has(id)),
+              byAuthor: authorshipActive || role !== "all",
+              indexTested: exact !== undefined && !exact.capped,
+              // Without a folder of its own the call has no project to sweep.
+              ...((directoryFilter ?? callerDirectory) !== undefined && {
+                deep: {
+                  args: {
+                    ...(after == null &&
+                      (before == null
+                        ? { since: "7d" }
+                        : { after: new Date(before - 7 * 86_400_000).toISOString() })),
+                    // The deep gate counts only a project scope the caller asked for.
+                    ...(!directoryFilter &&
+                      args.scope !== "project" &&
+                      args.project !== true && { project: true }),
+                    deep: true,
+                  },
+                  ...(covers.length > 0 && { covers: covers.join(" and ") }),
+                },
+              }),
+            };
+          };
           if (scope !== "global") pushUnique(normalized.limitedBy, "scope");
         }
 
@@ -4263,6 +4641,8 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           sessions: drillTargets,
           deepSet,
           ftsBySession,
+          hitsFirst,
+          readOn: exactMode && namesSessions,
           ...(timeWindow && { window: timeWindow }),
           query: queryMeta,
           explain,
@@ -4327,8 +4707,8 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
         ): {
           coverage: SearchCoverage;
           searchedSessions: Array<{ id: string; title: string; directory: string }>;
+          targets: DrillTargetStats[];
           loadErrorCount: number;
-          incomplete: boolean;
           /** Statement half of the empty-pool warning, when the authorship pass
            *  emptied at least one drilled session. finish() adds the advice. */
           authorshipEmptied?: string;
@@ -4430,18 +4810,22 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           return {
             coverage,
             searchedSessions,
+            targets,
             loadErrorCount,
-            incomplete: loadErrorCount > 0,
             ...(authorshipEmptied != null && { authorshipEmptied }),
             ...(toolFilter && { toolCounts: poolToolNames(pools) }),
           };
         };
 
-        const queryLower = args.query.toLowerCase();
         let smartTokensMemo: string[] | undefined;
         const makeFindMatch = (effectiveMode: MatchMode): MatchFinder => {
           return (text) => {
-            if (effectiveMode === "regex" && regex) return regexFirstIndex(regex, text);
+            if (effectiveMode === "regex" && regex) {
+              // It only decides where an expanded text is cut, so it gets a
+              // fraction of the time a scan does.
+              const at = performance.now() + SCAN_TIME_BUDGET_MS / 10;
+              return regexFirstIndex(regex, text, { at, untested: false });
+            }
             const lower = text.toLowerCase();
             if (effectiveMode === "literal") return lower.indexOf(queryLower);
             smartTokensMemo ??= parseQuery(args.query).tokens;
@@ -4582,6 +4966,29 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           }).text;
         };
 
+        /** When a literal/regex scan has to stop (set as one starts). */
+        const deadline: MatchDeadline = { at: Number.POSITIVE_INFINITY, untested: false };
+
+        /** What an exact search read but did not test: the rest of messages
+         *  too large to read whole, and what a scan was too slow for. */
+        const untestedWarnings = (targets: readonly DrillTargetStats[]): string[] => {
+          const cut = targets.flatMap((target) =>
+            (target.cutMessages ?? []).map((id) => `${id} in ${target.sessionId}`),
+          );
+          return [
+            ...(deadline.untested
+              ? [
+                  "Matching was too slow to test all the text that was read, so matches may be missing. Use a simpler pattern or search fewer sessions.",
+                ]
+              : []),
+            ...(cut.length > 0
+              ? [
+                  `${plural(cut.length, "message")} ${cut.length === 1 ? "was" : "were"} too large to read whole, and the rest of ${cut.length === 1 ? "it" : "them"} was not searched. recall_get reads on: ${cut.slice(0, 3).join(", ")}${cut.length > 3 ? ", …" : ""}.`,
+                ]
+              : []),
+          ];
+        };
+
         const finish = async (
           out: SearchOutput,
           final: SearchResult[],
@@ -4604,7 +5011,18 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
               semanticReservedSet.has(r.sessionID),
             ).length;
           }
-          if (outCtx.incomplete) {
+          // Set before the coverage is, so it comes ahead of it in the output.
+          if (
+            exactMode &&
+            !deepMode &&
+            sourceUnavailable === undefined &&
+            final.length < resultsArg &&
+            exactScope
+          ) {
+            const left = incompleteSearch(exactScope(final), outCtx.targets);
+            if (left) out.incomplete = left;
+          }
+          if (outCtx.loadErrorCount > 0) {
             warnings.push(
               `${outCtx.loadErrorCount} session${outCtx.loadErrorCount === 1 ? "" : "s"} failed to load; results may be partial.`,
             );
@@ -4625,6 +5043,10 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
                   );
             warnings.splice(historyWarningsAt, 0, ...historyWarnings);
           }
+          // Ahead of the others, since the output shows only the first few.
+          if (exactMode && final.length < resultsArg) {
+            warnings.unshift(...untestedWarnings(outCtx.targets));
+          }
           if (final.length === 0 && toolName && toolFilter && outCtx.toolCounts) {
             const { kept, removed } = outCtx.toolCounts;
             const toolNames = toolNamesCoverage(toolName, toolFilter, kept, removed);
@@ -4633,7 +5055,9 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           return respond(
             attachCommonOutput(expanded, {
               final,
-              searchedSessions: outCtx.searchedSessions,
+              // After a scan that left text untested, no session is known to miss.
+              searchedSessions: deadline.untested ? [] : outCtx.searchedSessions,
+              targets: sourceUnavailable === undefined ? outCtx.targets : undefined,
               coverage: outCtx.coverage,
               warnings,
               directory: directoryFilter,
@@ -4643,7 +5067,8 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
               query: args.query,
               currentSessionID,
               currentSessionExcluded,
-              excludeExplicitOff: excludeExplicit === false,
+              // A search that names its sessions asked for this one.
+              excludeExplicitOff: excludeExplicit === false && !namesSessions,
               excludeFamily,
               ...(excludedMatches && { excludedMatches }),
               requested: resultsArg,
@@ -4740,14 +5165,14 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
           const collected: SearchResult[] = [];
           let total = 0;
           let early = false;
-          const scanStart = performance.now();
+          deadline.at = performance.now() + SCAN_TIME_BUDGET_MS;
           for (const pool of pools) {
-            if (collected.length >= scanLimit) {
+            if (collected.length >= scanLimit || ctx.abort.aborted) {
               early = true;
               break;
             }
-            if (ctx.abort.aborted || performance.now() - scanStart > SCAN_TIME_BUDGET_MS) {
-              early = true;
+            if (performance.now() > deadline.at) {
+              deadline.untested = true;
               break;
             }
             const relevance = relevanceBySession.get(pool.target.sessionId) ?? "unknown";
@@ -4756,7 +5181,7 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
             collected.push(...result.results);
             total += result.total;
           }
-          return { collected, total, early };
+          return { collected, total, early: early || deadline.untested };
         };
         const literalMatcher = (
           candidates: Candidate[],
@@ -4775,6 +5200,7 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
               widthArg,
               emitAuthorship,
               searchNow,
+              deadline,
             );
 
         const loadErrorSuffixOf = (count: number): string =>
@@ -4886,13 +5312,23 @@ Modes: literal exact substring; smart ranked BM25; fuzzy looser; regex pattern (
             group: groupMode,
             ...(effMode !== "literal" ? { matchMode: effMode } : {}),
           };
+          let beyond = deepCursor?.beyond ?? 0;
           if (deepResult.continuation) {
+            const { remaining, current, before: resumeAt } = deepResult.continuation;
+            const next = remaining.slice(0, MAX_CURSOR_TARGETS);
+            beyond += remaining.length - next.length;
             out.nextCursor = encodeDeepCursor({
               v: 1,
-              remaining: deepResult.continuation.remaining,
-              current: deepResult.continuation.current,
-              before: deepResult.continuation.before,
+              remaining: next,
+              current,
+              before: resumeAt,
+              ...(beyond > 0 && { beyond }),
             });
+          }
+          if (beyond > 0) {
+            normalized.warnings.push(
+              `${plural(beyond, "more session")} in scope, the least recently active, ${beyond === 1 ? "is" : "are"} past what this sweep's cursor can name and will not be swept. Narrow the project or the time range to reach them.`,
+            );
           }
           return await finish(out, final, effMode, outCtx);
         }

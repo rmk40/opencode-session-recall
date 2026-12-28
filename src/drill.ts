@@ -32,9 +32,12 @@ import { yieldOnBudget } from "./yield.js";
  *
  * Untargeted drill pages newest-first and truncates each part to the existing
  * per-candidate cap immediately; it stops at the per-session retained budget or
- * once pages stop matching any query anchor. Targeted drill (a session with FTS
- * hits) point-fetches the hit message plus its stored prev/next neighbors. A
- * per-query retained budget caps the whole drill.
+ * once pages stop matching any query anchor, a rule an exact search of named
+ * sessions turns off ({@link DrillInput.readOn}). Targeted drill (a session with
+ * FTS hits) point-fetches the hit message plus its stored prev/next neighbors,
+ * before the walk when the hits are known to match
+ * ({@link DrillInput.hitsFirst}). A per-query retained budget caps the whole
+ * drill.
  *
  * A search with a time window reads only toward it. With an upper bound the
  * walk starts where the source's seek says (v2), below every message created
@@ -95,6 +98,14 @@ export type DrillInput = {
   deepSet: Set<string>;
   /** Targeted point-fetch hints per session, from the FTS rows. */
   ftsBySession?: Map<string, FtsHit[]>;
+  /** Read the `ftsBySession` messages before the walk rather than after it,
+   *  so the walk cannot use up the session's budget first. For rows known to
+   *  hold the text searched for. */
+  hitsFirst?: boolean;
+  /** Walk on past pages that match no anchor, to the session's end or its
+   *  budget. For an exact search of sessions the caller named: stopping early
+   *  there reports text as absent that was never read. */
+  readOn?: boolean;
   query: ParsedQuery;
   mode: Bm25Mode;
   explain: boolean;
@@ -159,8 +170,10 @@ export type DrilledPool = {
   authorshipToolNames?: Map<string, number>;
 };
 
-/** A target's {@link DrillSessionStats}, with the session it describes. */
-export type DrillTargetStats = DrillSessionStats & { sessionId: string };
+/** A target's {@link DrillSessionStats}, with the session it describes.
+ *  `cutMessages` names the messages in its pool that were too large to read
+ *  whole (`HistoryMessage.partial`), so part of them was not searched. */
+export type DrillTargetStats = DrillSessionStats & { sessionId: string; cutMessages?: string[] };
 
 export type DrillOutput = {
   hits: Bm25Hit[];
@@ -367,6 +380,8 @@ export type DeepCursorPayload = {
   remaining: string[];
   current: string | null;
   before: string | null;
+  /** Sessions of the sweep's scope the cursor had no room to name. */
+  beyond?: number;
 };
 
 export function encodeDeepCursor(payload: DeepCursorPayload): string {
@@ -386,7 +401,8 @@ export function decodeDeepCursor(raw: string): DeepCursorPayload | null {
     if (remaining.length !== rec.remaining.length) return null;
     const current = typeof rec.current === "string" ? rec.current : null;
     const before = typeof rec.before === "string" ? rec.before : null;
-    return { v: 1, remaining, current, before };
+    const beyond = Number.isSafeInteger(rec.beyond) ? Number(rec.beyond) : 0;
+    return { v: 1, remaining, current, before, ...(beyond > 0 && { beyond }) };
   } catch {
     return null;
   }
@@ -397,13 +413,14 @@ export function decodeDeepCursor(raw: string): DeepCursorPayload | null {
  * normalized once, without the slice-dependent digest. The parts are dropped;
  * `message` keeps only `info`, for ordering through `compareMessages`.
  * `retained` is the message's charge against the per-session budget and
- * `chars` the candidate chars it holds.
+ * `chars` the candidate chars it holds. `cut` marks one the read cut short.
  */
 type DrilledMessage = {
   message: HistoryMessage;
   candidates: Candidate[];
   retained: number;
   chars: number;
+  cut: boolean;
 };
 
 /** One cached newest-first page and the cursor it returned. */
@@ -431,6 +448,10 @@ type Slice = {
 /** History reads a slice made, counted as `seekAt`, `pageAt` and `pointAt`
  *  fetch. */
 type SliceReads = { fetches: number };
+
+/** The FTS rows whose messages a slice point-fetches, before its walk
+ *  (`first`) or after it. */
+type PointTargets = { hits: FtsHit[]; first: boolean };
 
 /**
  * The candidates one query's slice of a session builds to. `signature` names
@@ -720,6 +741,7 @@ export function createDrill(deps: DrillDeps): Drill {
       candidates,
       retained: retainedOf(candidates),
       chars: charsUsed,
+      cut: msg.partial !== undefined,
     };
   }
 
@@ -878,7 +900,9 @@ export function createDrill(deps: DrillDeps): Drill {
    * ending the walk as `sessionBudget` or `queryBudget`. A point lookup that
    * finds a message outside the window is charged to the same bounds, and
    * each lookup checks them first: the walk's bound leaves the rest unread
-   * as `targetsCut` and the drill's as `queryBudget`. Pages before the
+   * as `targetsCut` and the drill's as `queryBudget`. Lookups that run
+   * before the walk leave it to say how the session ended, and once they have
+   * used up a budget it reads no page. Pages before the
    * first one holding a message in the window do not count for the anchor
    * stop; after it, a page holding none counts as one that matched no
    * anchor. A window with both bounds asks for its floor ({@link floorAt})
@@ -895,7 +919,7 @@ export function createDrill(deps: DrillDeps): Drill {
     entry: SessionEntry,
     target: DrillTarget,
     needles: string[],
-    ftsHits: FtsHit[] | undefined,
+    lookups: PointTargets | undefined,
     window: TimeWindow | undefined,
     outsideQuery: OutsideRead,
     abort: AbortSignal | undefined,
@@ -927,8 +951,53 @@ export function createDrill(deps: DrillDeps): Drill {
     const lower = window?.after !== undefined ? { ...window, after: window.after } : undefined;
     let floorAsked = lower !== undefined && lower.before !== undefined;
     let floor = floorAsked && lower ? await floorAt(entry, target, lower, reads) : undefined;
-    // Untargeted: bounded newest-first paging, from the window's upper bound.
     const start = floor === null ? null : await seekAt(entry, target, window?.before, reads);
+
+    // Targeted: point-fetch each FTS hit's message plus its stored neighbors,
+    // charging their retained chars against the SAME per-session budget as the
+    // untargeted paging — once the session's budget is exhausted, stop fetching
+    // further point targets (matching the documented per-session bound). A
+    // message outside the window is charged to the out-of-window bounds
+    // instead, which each fetch checks too. A session with nothing at or
+    // before the upper bound has none to fetch, and an aborted walk fetches
+    // nothing more. Returns why it left lookups unread, if it did.
+    const points: Array<[string, DrilledMessage]> = [];
+    const readTargets = async (): Promise<"targetsCut" | "queryBudget" | undefined> => {
+      if (start === null) return undefined;
+      const wanted = new Set<string>();
+      for (const hit of lookups?.hits ?? []) {
+        wanted.add(hit.messageId);
+        if (hit.prevMessageId) wanted.add(hit.prevMessageId);
+        if (hit.nextMessageId) wanted.add(hit.nextMessageId);
+      }
+      const asked = new Set<string>();
+      for (const messageID of wanted) {
+        if (abort?.aborted) return undefined;
+        // A message the walk read is in the slice already, or outside the
+        // window.
+        if (read.has(messageID)) continue;
+        if (!outsideWithin(outsideQuery, limits.drillCharsPerQuery)) return "queryBudget";
+        if (!withinSession()) return "targetsCut";
+        asked.add(messageID);
+        const msg = await pointAt(entry, target, messageID, asked, reads);
+        if (!msg) continue;
+        const id = msg.message.info.id;
+        if (sideOf(window, msg.message.info.time.created) !== "inside") {
+          if (!read.has(id)) passOutside(msg);
+          read.add(id);
+          continue;
+        }
+        read.add(id);
+        byId.set(id, msg);
+        retained += msg.retained;
+        points.push([messageID, msg]);
+      }
+      return undefined;
+    };
+    // Cut short here, they leave the walk no budget, so it reports the stop.
+    if (lookups?.first) await readTargets();
+
+    // Untargeted: bounded newest-first paging, from the window's upper bound.
     let cursor = start ?? undefined;
     let pagesWalked = 0;
     let stop: SliceStop = "end";
@@ -941,6 +1010,14 @@ export function createDrill(deps: DrillDeps): Drill {
       for (;;) {
         if (abort?.aborted) {
           stop = "aborted";
+          break;
+        }
+        if (!outsideWithin(outsideQuery, limits.drillCharsPerQuery)) {
+          stop = "queryBudget";
+          break;
+        }
+        if (!withinSession()) {
+          stop = "sessionBudget";
           break;
         }
         const page = await pageAt(entry, target, cursor, reads);
@@ -997,61 +1074,13 @@ export function createDrill(deps: DrillDeps): Drill {
           stop = "anchor";
           break;
         }
-        if (!outsideWithin(outsideQuery, limits.drillCharsPerQuery)) {
-          stop = "queryBudget";
-          break;
-        }
-        if (!withinSession()) {
-          stop = "sessionBudget";
-          break;
-        }
       }
     }
 
-    // Targeted: point-fetch each FTS hit's message plus its stored neighbors,
-    // charging their retained chars against the SAME per-session budget as the
-    // untargeted paging — once the session's budget is exhausted, stop fetching
-    // further point targets (matching the documented per-session bound). A
-    // message outside the window is charged to the out-of-window bounds
-    // instead, which each fetch checks too. A session with nothing at or
-    // before the upper bound has none to fetch, and an aborted walk fetches
-    // nothing more.
-    const points: Array<[string, DrilledMessage]> = [];
-    if (start !== null && stop !== "aborted" && ftsHits && ftsHits.length > 0) {
-      const wanted = new Set<string>();
-      for (const hit of ftsHits) {
-        wanted.add(hit.messageId);
-        if (hit.prevMessageId) wanted.add(hit.prevMessageId);
-        if (hit.nextMessageId) wanted.add(hit.nextMessageId);
-      }
-      const asked = new Set<string>();
-      for (const messageID of wanted) {
-        // A message the walk read is in the slice already, or outside the
-        // window.
-        if (read.has(messageID)) continue;
-        // A walk that already stopped on one of these keeps its reason.
-        if (!outsideWithin(outsideQuery, limits.drillCharsPerQuery)) {
-          if (stop === "end" || stop === "anchor") stop = "queryBudget";
-          break;
-        }
-        if (!withinSession()) {
-          if (stop === "end" || stop === "anchor") stop = "targetsCut";
-          break;
-        }
-        asked.add(messageID);
-        const msg = await pointAt(entry, target, messageID, asked, reads);
-        if (!msg) continue;
-        const id = msg.message.info.id;
-        if (sideOf(window, msg.message.info.time.created) !== "inside") {
-          if (!read.has(id)) passOutside(msg);
-          read.add(id);
-          continue;
-        }
-        read.add(id);
-        byId.set(id, msg);
-        retained += msg.retained;
-        points.push([messageID, msg]);
-      }
+    if (!lookups?.first && stop !== "aborted") {
+      const cut = await readTargets();
+      // A walk that stopped on a budget keeps that reason.
+      if (cut && (stop === "end" || stop === "anchor")) stop = cut;
     }
 
     return {
@@ -1117,18 +1146,25 @@ export function createDrill(deps: DrillDeps): Drill {
   async function candidatesFor(
     target: DrillTarget,
     needles: string[],
-    ftsHits: FtsHit[] | undefined,
+    lookups: PointTargets | undefined,
     window: TimeWindow | undefined,
     outsideQuery: OutsideRead,
     abort: AbortSignal | undefined,
-  ): Promise<{ build: SliceBuild; fetched: number; stop: SliceStop; cached: boolean }> {
+  ): Promise<{
+    build: SliceBuild;
+    fetched: number;
+    stop: SliceStop;
+    cached: boolean;
+    cutMessages: string[];
+  }> {
     const entry = entryFor(target);
     try {
-      const slice = await sliceFor(entry, target, needles, ftsHits, window, outsideQuery, abort);
+      const slice = await sliceFor(entry, target, needles, lookups, window, outsideQuery, abort);
       const read = {
         fetched: slice.read,
         stop: slice.stop,
         cached: slice.fetches === 0,
+        cutMessages: slice.messages.filter((msg) => msg.cut).map((msg) => msg.message.info.id),
       };
       if (entry.build?.signature === slice.signature) {
         return { build: restamped(entry.build, target.parentID), ...read };
@@ -1149,7 +1185,7 @@ export function createDrill(deps: DrillDeps): Drill {
    *  shortlisted session under the per-query budget and returns its candidate
    *  pool plus which sessions were reached in the card-supported deep set. */
   async function collectPools(input: DrillInput): Promise<DrillPoolsOutput> {
-    const needles = anchorNeedles(input.query);
+    const needles = input.readOn ? [] : anchorNeedles(input.query);
     const pools: DrilledPool[] = [];
     const drilledSessions: string[] = [];
     const targets: DrillTargetStats[] = [];
@@ -1174,12 +1210,13 @@ export function createDrill(deps: DrillDeps): Drill {
         targets.push(...unreadTargets(input.sessions, i, "queryBudget"));
         break;
       }
+      const hits = input.ftsBySession?.get(target.sessionId);
       let read: Awaited<ReturnType<typeof candidatesFor>>;
       try {
         read = await candidatesFor(
           target,
           needles,
-          input.ftsBySession?.get(target.sessionId),
+          hits && { hits, first: input.hitsFirst === true },
           input.window,
           outsideQuery,
           input.abort,
@@ -1203,7 +1240,12 @@ export function createDrill(deps: DrillDeps): Drill {
         ...(read.cached && { cached: true as const }),
       };
       pools.push({ target, ...pool, stats });
-      targets.push({ sessionId: target.sessionId, ...stats });
+      const { cutMessages } = read;
+      targets.push({
+        sessionId: target.sessionId,
+        ...stats,
+        ...(cutMessages.length > 0 && { cutMessages }),
+      });
     }
     return { pools, drilledSessions, targets, loadErrors, budgetExhausted };
   }
@@ -1380,6 +1422,7 @@ export function createDrill(deps: DrillDeps): Drill {
         fetched: number;
         nextBefore: string | null;
         stopped: SweepStop | undefined;
+        cutMessages: string[];
       }> => {
         const messages: HistoryMessage[] = [];
         let fetched = 0;
@@ -1477,6 +1520,7 @@ export function createDrill(deps: DrillDeps): Drill {
           fetched,
           nextBefore: stopped ? (cursor ?? null) : null,
           stopped,
+          cutMessages: messages.filter((msg) => msg.partial).map((msg) => msg.info.id),
         };
       };
 
@@ -1512,7 +1556,12 @@ export function createDrill(deps: DrillDeps): Drill {
           stop: swept.stopped ?? "end",
         };
         pools.push({ target, ...pool, stats });
-        targetStats.push({ sessionId: target.sessionId, ...stats });
+        const { cutMessages } = swept;
+        targetStats.push({
+          sessionId: target.sessionId,
+          ...stats,
+          ...(cutMessages.length > 0 && { cutMessages }),
+        });
         drilledSessions.push(target.sessionId);
         if (swept.stopped) {
           sessionsPartial++;

@@ -279,7 +279,8 @@ export function createV1HistorySource(clients: V1Clients): HistorySource {
     },
 
     // No `messagePageAscending`: the v1 endpoint pages newest first only, so
-    // callers report oldest-first paging as unsupported here.
+    // callers report oldest-first paging as unsupported here. No `cursorsAt`
+    // either: its cursors come only from its own pages.
     async messagePage(o): Promise<MessagePage> {
       return fetchMessagePage(scoped, o);
     },

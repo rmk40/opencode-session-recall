@@ -146,8 +146,8 @@ function recording(): { db: ReadOnlyDb; statements: Statement[]; violations: str
 
 /** Every history statement the reader and the sync run over the long
  *  session: pages either way and from deep inside it, a cut message and its
- *  continuation, point reads, seeks, floors, checkpoints, range digests and
- *  a poll. */
+ *  continuation, point reads, a message's cursors, seeks, floors,
+ *  checkpoints, range digests and a poll. */
 async function workload(): Promise<{ statements: Statement[]; violations: string[] }> {
   const { db, statements, violations } = recording();
   const source = createV2HistorySource(db, { schema, yieldBetween: async () => {} });
@@ -173,6 +173,11 @@ async function workload(): Promise<{ statements: Statement[]; violations: string
     partOrdinal: partial.partial!.nextOrdinal,
   });
   await source.getMessage("ses_long", `msg_${String(ROWS / 2).padStart(6, "0")}`);
+  const at = await source.cursorsAt!({
+    sessionID: "ses_long",
+    messageID: `msg_${String(ROWS / 2).padStart(6, "0")}`,
+  });
+  if (!at.ok) throw new Error(at.error ?? at.reason);
   const middle = Date.now() - 60_000 - ROWS / 2;
   await source.seekPage!({ sessionID: "ses_long", until: middle });
   await source.seqFloor!({ sessionID: "ses_long", after: middle, before: middle + 100 });
