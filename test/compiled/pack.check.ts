@@ -19,7 +19,8 @@ function packedPaths(): string[] {
     cwd: ROOT,
     encoding: "utf8",
   });
-  const [pack] = JSON.parse(out) as Array<{ files: Array<{ path: string }> }>;
+  // A list of packs up to npm 11, an object keyed by package name from npm 12.
+  const [pack] = Object.values(JSON.parse(out) as Record<string, { files: { path: string }[] }>);
   return (pack?.files ?? []).map((file) => file.path);
 }
 
