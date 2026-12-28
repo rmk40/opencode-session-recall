@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { search } from "../src/search.js";
 import { createFetchGate, type FetchGate } from "../src/fetch-gate.js";
-import { encodeDeepCursor } from "../src/drill.js";
+import { decodeDeepCursor, encodeDeepCursor, type DeepCursorPayload } from "../src/drill.js";
 import type { ErrorOutput, Limits, SearchOutput } from "../src/types.js";
 import {
   PROJECT_DIR,
@@ -631,6 +631,88 @@ describe("deep budget stop and cursor continuation", () => {
 });
 
 // ── Zod-bypass coercion (AGENTS.md host path) ────────────────────────────────
+
+describe("a deep sweep that leaves more sessions than its cursor can name", () => {
+  const COUNT = 1_200;
+  // As long as an opencode session id.
+  const idOf = (i: number): string => `ses_${String(i).padStart(26, "0")}`;
+  const beyondIn = (out: SearchOutput): string | undefined =>
+    out.warnings?.find((w) => w.includes("past what this sweep's cursor can name"));
+
+  it("names 200 of them and counts the rest, on the resumed calls too", async () => {
+    const h = makeFakeHarness({ corpus: { sessions: [], messagesBySession: {} } });
+    for (let i = 0; i < COUNT; i++) {
+      const updated = NOW - i * 1_000;
+      addSession(h, session(idOf(i), `Note ${i}`, PROJECT_DIR, updated), [
+        bundle(userMessage(`m-${i}`, idOf(i), updated - 500), [
+          textPart(`p-${i}`, idOf(i), `m-${i}`, "sweepterm"),
+        ]),
+      ]);
+    }
+    // Any page spends the budget, so each call sweeps one session.
+    const limits: Limits = { ...TEST_LIMITS, deepCharsPerQuery: 1 };
+    const { deps, cleanup } = await recallDeps(h, limits);
+    try {
+      const recall = search(h.source, true, limits, deps);
+      const ctx = makeContext({ sessionID: "s-elsewhere" }).ctx;
+      const args = { query: "sweepterm", deep: true, project: true, since: "7d" };
+      const first = await runTool<SearchOutput>(recall, args, ctx);
+      expect(first.ok).toBe(true);
+      expect(first.results.map((r) => r.sessionID)).toEqual([idOf(0)]);
+      expect(decodeDeepCursor(first.nextCursor!)?.remaining).toEqual(
+        Array.from({ length: 200 }, (_, i) => idOf(i + 1)),
+      );
+      expect(beyondIn(first)).toMatch(/^999 more sessions in scope/);
+
+      const second = await runTool<SearchOutput>(
+        recall,
+        { query: "sweepterm", deepCursor: first.nextCursor },
+        ctx,
+      );
+      expect(second.results.map((r) => r.sessionID)).toEqual([idOf(1)]);
+      expect(decodeDeepCursor(second.nextCursor!)?.remaining).toHaveLength(199);
+      expect(beyondIn(second)).toMatch(/^999 more sessions in scope/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("still counts them on the call that finishes the sweep, and warns of none when none were left out", async () => {
+    const h = makeFakeHarness();
+    const { deps, cleanup } = await makeRecallDeps(h);
+    try {
+      const recall = search(h.source, true, TEST_LIMITS, deps);
+      const resume = (beyond?: number) =>
+        runTool<SearchOutput>(recall, {
+          query: "rate",
+          deepCursor: encodeDeepCursor({
+            v: 1,
+            remaining: ["s-project-2"],
+            current: null,
+            before: null,
+            ...(beyond !== undefined && { beyond }),
+          }),
+        });
+      const last = await resume(1);
+      expect(last.nextCursor).toBeUndefined();
+      expect(beyondIn(last)).toMatch(
+        /^1 more session in scope, the least recently active, is past/,
+      );
+      expect(beyondIn(await resume())).toBeUndefined();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("reads a count that is not a positive whole number as absent", () => {
+    const payload: DeepCursorPayload = { v: 1, remaining: ["s-a"], current: null, before: null };
+    expect(decodeDeepCursor(encodeDeepCursor({ ...payload, beyond: 7 }))?.beyond).toBe(7);
+    for (const beyond of [0, -3, 1.5, "7", null, {}]) {
+      const raw = encodeDeepCursor({ ...payload, beyond } as unknown as DeepCursorPayload);
+      expect(decodeDeepCursor(raw), JSON.stringify(beyond)).toStrictEqual(payload);
+    }
+  });
+});
 
 describe("deep args survive the Zod-bypass host path", () => {
   it("coerces raw deep/sessions/deepCursor without throwing", async () => {

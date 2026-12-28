@@ -109,7 +109,8 @@ export type SearchSuggestion = {
 /**
  * Why a drill stopped reading one target session.
  *
- * - `anchor`: a page after the first matched none of the query's anchors.
+ * - `anchor`: a page after the first matched none of the query's anchors (a
+ *   literal or regex search of named sessions reads on instead).
  * - `sessionBudget`: the per-session retained-chars budget ran out while
  *   paging.
  * - `targetsCut`: paging stopped for another reason, then the per-session
@@ -470,6 +471,13 @@ export type SearchOutput = TrimmedFields & {
   degradeKind?: DegradeKind;
   /** Which grouping was applied */
   group?: GroupMode;
+  /** Present on a literal or regex search that returned fewer results than
+   *  asked for while history that may hold the text was left unread: what was
+   *  read, and how to read on (`example` holds the arguments to add). An empty
+   *  exact search without it read everything in its scope, apart from what a
+   *  warning names. A deep sweep never sets it: `nextCursor` says what that
+   *  left. */
+  incomplete?: SearchSuggestion;
   warnings?: string[];
   suggestions?: SearchSuggestion[];
   coverage?: SearchCoverage;

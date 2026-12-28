@@ -285,4 +285,30 @@ export const EVAL_CASES: EvalCase[] = [
     relevantSessionIDs: ["e-temp-old"],
     expect: { notInResults: ["e-temp-new"] },
   },
+  {
+    // The query's words rank three other cards above e-gauge's, and two
+    // sessions are opened: only the index's rows can tell that e-gauge is
+    // the one holding the text as written.
+    name: "exact text: a literal only the slim index holds as written",
+    args: {
+      query: "tidal gauge offset",
+      match: "literal",
+      group: "session",
+      scope: "global",
+      sessionLimit: 2,
+    },
+    relevantSessionIDs: ["e-gauge"],
+  },
+  {
+    // The same through a pattern of alternatives, one of them in no session.
+    name: "exact text: a pattern of alternatives",
+    args: {
+      query: "\\b(?:gauge tidal offsets|tidal gauge offset)\\b",
+      match: "regex",
+      group: "session",
+      scope: "global",
+      sessionLimit: 2,
+    },
+    relevantSessionIDs: ["e-gauge"],
+  },
 ];

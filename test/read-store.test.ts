@@ -144,6 +144,7 @@ const READ_METHODS = [
   "cardWriteRev",
   "cardsPage",
   "cardsSince",
+  "exactSearchPausing",
   "ftsSearch",
   "ftsSearchPausing",
   "getCard",
@@ -491,6 +492,14 @@ describe("an open read store", () => {
       expect(reader.ftsSearch(query).map((hit) => hit.sessionId)).toEqual(["s1"]);
       const paused = await reader.ftsSearchPausing(query, async () => {});
       expect(paused.map((hit) => hit.sessionId)).toEqual(["s1"]);
+      const matches = (text: string): boolean => text.includes("the slim index");
+      for (const where of [{ texts: ["the slim index"] }, { sessions: ["s1", "s2"] }]) {
+        const exact = await reader.exactSearchPausing(
+          { ...where, matches, perSession: 5 },
+          async () => {},
+        );
+        expect(exact.hits.map((hit) => hit.partId)).toEqual(["p1"]);
+      }
       expect(reader.getMeta("schema_version")).toBe("5");
       expect(reader.leaseStatus()).toEqual(writer.leaseStatus());
       expect(reader.leaseStatus()?.holder).toBe("holder");

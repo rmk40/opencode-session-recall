@@ -362,7 +362,7 @@ describe("v2 seekPage reading the creation-time index and seq ranges in turn", (
     expect(await firstPage(source, "ses_a", 5_000)).toEqual([id(1_500), id(1_499), id(1_498)]);
   });
 
-  it("gives up for the newest page once both sides together have examined 40,000 rows, though neither alone has", async () => {
+  it("starts at the highest row found once both sides together have examined 40,000 rows, though neither alone has", async () => {
     // Seqs 1 to 15,000, created at their seq, then one row at seq 55,000
     // after either bound. The range reads walk 40,000 empty seqs down to the
     // creation-time pages' highest seq, 2,000 a read, while the pages read
@@ -377,7 +377,11 @@ describe("v2 seekPage reading the creation-time index and seq ranges in turn", (
     // 15,000 rows at or before the bound: after 14 pages (14,000 rows) and
     // 13 range reads (26,000 seqs), neither side is done.
     const capped = await seek(t, 15_000);
-    expect(capped.sought).toEqual({ ok: true, value: undefined });
+    expect(await firstPage(capped.source, "ses_a", 15_000)).toEqual([
+      "ses_a-15000",
+      "ses_a-14999",
+      "ses_a-14998",
+    ]);
     expect(capped.reads).toHaveLength(28);
     for (const sql of capped.reads) {
       expect(["seq", "time_created", "id"]).toEqual(expect.arrayContaining(selected(sql)));
@@ -469,6 +473,23 @@ describe("v2 seqFloor", () => {
     for (const sql of reads) expect(sql).not.toMatch(/\bdata\b/);
   });
 
+  it("answers the lowest row found once both sides together have examined 40,000 rows", async () => {
+    // One row at seq 1 before the window, then 15,000 inside it from seq
+    // 40,001 on. The range reads walk the empty seqs up from the oldest row
+    // while the pages read the window's rows, and neither side is done.
+    const t = await fresh();
+    session(t, "ses_a");
+    t.db.exec("BEGIN");
+    row(t, "ses_a", 1, 1);
+    for (let i = 1; i <= 15_000; i++) row(t, "ses_a", 40_000 + i, 1_000 + i);
+    t.db.exec("COMMIT");
+    const { value, reads } = await floorOf(t, "ses_a", 1_000);
+    expect(value).toBe(40_001);
+    // Both sides stopped at the bound: 14 pages, the oldest row and 13 range
+    // reads.
+    expect(reads).toHaveLength(28);
+  }, 30_000);
+
   it("leaves out a fork's copies of its parent's rows", async () => {
     const t = await fresh();
     session(t, "ses_parent");
@@ -494,6 +515,79 @@ describe("v2 seqFloor", () => {
     expect(
       await source.seqFloor!({ sessionID: "ses_a", after: 1, before: Number.NaN }),
     ).toMatchObject({ ok: false, reason: "error" });
+  });
+});
+
+describe("v2 cursorsAt", () => {
+  it("names the pages that start at a message and right after it, in one read of its seq", async () => {
+    const t = await fresh();
+    session(t, "ses_a");
+    // Sparse seqs, as a session that opencode wrote events between has.
+    for (const seq of [2, 5, 9, 14, 20]) row(t, "ses_a", seq, seq * 1_000);
+    const { source, spy } = await open(t);
+    spy.statements.length = 0;
+    const at = await source.cursorsAt!({ sessionID: "ses_a", messageID: "ses_a-9" });
+    const reads = spy.statements.filter((sql) => /\bsession_message\b/.test(sql));
+    expect(reads).toHaveLength(1);
+    expect(reads[0]).toMatch(/^\s*SELECT seq FROM\b/);
+    if (!at.ok) throw new Error(at.error ?? at.reason);
+
+    const older = await source.messagePage({
+      sessionID: "ses_a",
+      limit: 2,
+      before: at.value.older,
+    });
+    expect(older.items.map((m) => m.info.id)).toEqual(["ses_a-9", "ses_a-5"]);
+    const newer = await source.messagePageAscending!({
+      sessionID: "ses_a",
+      limit: 5,
+      after: at.value.newer,
+    });
+    expect(newer.items.map((m) => m.info.id)).toEqual(["ses_a-14", "ses_a-20"]);
+  });
+
+  it("answers not-found for a message no page of the session holds", async () => {
+    const t = await fresh();
+    session(t, "ses_parent");
+    row(t, "ses_parent", 1, 1_000);
+    insertMessage(t.db, {
+      id: "switch",
+      session_id: "ses_parent",
+      type: "agent-switched",
+      seq: 2,
+      time_created: 2_000,
+      data: { agent: "plan", time: { created: 2_000 } },
+    });
+    const [copy] = writeFork(t.db, {
+      parentID: "ses_parent",
+      forkID: "ses_fork",
+      created: 10_000,
+      style: "parts",
+    });
+    const { source } = await open(t);
+    for (const [sessionID, messageID] of [
+      ["ses_parent", "gone"],
+      ["ses_gone", "ses_parent-1"],
+      // Another session's message, a row that is no message, and a fork's
+      // copy of its parent's.
+      ["ses_fork", "ses_parent-1"],
+      ["ses_parent", "switch"],
+      ["ses_fork", copy!],
+    ] as const) {
+      const at = await source.cursorsAt!({ sessionID, messageID });
+      expect(at, `${messageID} in ${sessionID}`).toMatchObject({ ok: false, reason: "not-found" });
+    }
+  });
+
+  it("answers unsupported for a message whose position no cursor can name", async () => {
+    const t = await fresh();
+    session(t, "ses_a");
+    row(t, "ses_a", -1, 1_000);
+    const { source } = await open(t);
+    expect(await source.cursorsAt!({ sessionID: "ses_a", messageID: "ses_a--1" })).toMatchObject({
+      ok: false,
+      reason: "unsupported",
+    });
   });
 });
 

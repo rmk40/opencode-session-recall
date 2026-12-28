@@ -15,6 +15,7 @@
  *  - the current session's subagents: one holding the answer outranks a weak
  *    outsider, one whose prompt echoes the query ranks below the real answer,
  *    and one whose reply echoes it stays out under excludeFamily
+ *  - exact text only the slim index holds, in a session whose card ranks low
  *
  * The corpus is intentionally separate from `makeFixture` in helpers.ts so
  * eval cases stay stable even if the unit-test fixture changes.
@@ -199,6 +200,15 @@ export function makeEvalCorpus(now = Date.now()): EvalCorpus {
   // "2d" bound.
   const sTempOld = session("e-temp-old", "Widget sync pass A", PROJECT_DIR, now - 10 * DAY);
   const sTempNew = session("e-temp-new", "Widget sync pass B", PROJECT_DIR, now - 2 * HOUR);
+
+  // e-gauge: EXACT-TEXT needles. Its two sentences are only in reasoning, so
+  // only the slim index holds them; its title shares one of their words, so
+  // its card ranks, but below the cards of e-gauge-a to -c, whose titles hold
+  // every word and whose text never holds either sentence.
+  const sGauge = session("e-gauge", "Gauge readings", PROJECT_DIR, now - 5 * DAY);
+  const gaugeDecoys = ["a", "b", "c"].map((id, i) =>
+    session(`e-gauge-${id}`, `Tidal offset gauge ${id}`, PROJECT_DIR, now - 4 * DAY + i * HOUR),
+  );
 
   const messagesBySession: Record<string, MessageBundle[]> = {
     // ── e-auth: rare-term recall + exact phrase ────────────────────────
@@ -681,6 +691,31 @@ export function makeEvalCorpus(now = Date.now()): EvalCorpus {
       ]),
     ],
 
+    // ── e-gauge / e-gauge-a..c: text only the slim index holds as written ──
+    [sGauge.id]: [
+      bundle(userMessage("egg-1", sGauge.id, now - 5 * DAY - 1_000), [
+        textPart("egg-1p", sGauge.id, "egg-1", "Why do the readings drift?"),
+      ]),
+      bundle(assistantMessage("egg-2", sGauge.id, now - 5 * DAY), [
+        reasoningPart(
+          "egg-2p",
+          sGauge.id,
+          "egg-2",
+          "Each station stores a tidal gauge offset, and the importer adds it twice.",
+        ),
+      ]),
+    ],
+    ...Object.fromEntries(
+      gaugeDecoys.map((s) => [
+        s.id,
+        [
+          bundle(userMessage(`${s.id}-1`, s.id, s.time.updated), [
+            textPart(`${s.id}-1p`, s.id, `${s.id}-1`, "Chart the offset of each tidal gauge."),
+          ]),
+        ],
+      ]),
+    ),
+
     // ── e-out: output-only needle ("quaxolith" only in a tool OUTPUT) ─────
     [sOut.id]: [
       bundle(userMessage("eou-1", sOut.id, now - 6 * DAY - 1_000), [
@@ -734,6 +769,8 @@ export function makeEvalCorpus(now = Date.now()): EvalCorpus {
     sSkyops,
     sInv,
     sFts,
+    sGauge,
+    ...gaugeDecoys,
     sOut,
     sTempOld,
     sTempNew,
@@ -762,6 +799,8 @@ export function makeEvalCorpus(now = Date.now()): EvalCorpus {
     sSkyops,
     sInv,
     sFts,
+    sGauge,
+    ...gaugeDecoys,
     sOut,
     sTempOld,
     sTempNew,

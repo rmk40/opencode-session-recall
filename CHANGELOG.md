@@ -4,6 +4,64 @@ All notable changes to this project are documented here. This project follows
 [Conventional Commits](https://www.conventionalcommits.org/) and
 [Semantic Versioning](https://semver.org/).
 
+## 3.2.0
+
+Upgrading needs no migration, since the store stays at schema 5.
+
+A `literal` or `regex` search could come back empty although the text was
+there. Nothing in the response said it had read only part of the history. When
+such a search returns fewer results than asked for, a new field, `incomplete`,
+now says what it left unread and how to read on. Those responses no longer
+suggest `smart` instead or call a session searched when only part of it was read.
+
+These searches also find more on the first call.
+
+- In one session or a list of sessions, they read each session to its end or its
+  character budget. They used to stop at the first older page of messages that
+  shared no word with the query, often after 50 messages. They now start with
+  the messages the index points at. Of more than 12 named sessions, the ones
+  whose indexed text matches are opened first.
+- Across sessions, they open the sessions whose indexed messages and commands
+  hold the text before the ones that only rank well.
+- A `regex` is matched against the whole of a long tool output instead of its
+  first 50,000 characters. A slow pattern now stops after about two seconds and a
+  warning says so. It could hold up OpenCode for much longer before.
+
+On opencode v2, time bounds now work in very long sessions. With tens of
+thousands of messages after the bound, a search with `until` or `before` could
+start at the newest message, run out of budget before it reached the time range
+and return nothing.
+
+`recall_context` and `expand: "context"` find a message wherever it is in its
+session on opencode v2. They looked through the newest 200 messages only and
+answered "Message not found" for an older one, or left it out without saying so.
+opencode v1 can only page from the newest message, so the limit stays there. The
+response now says that the message is out of reach and that `recall_get` opens it.
+
+Project scope covers every session of the same OpenCode project, in `recall` and
+in `recall_sessions` listings filtered by `since` or `until`. It went by folder
+before, which left out worktrees outside the repository and the sessions from
+before a folder was moved or renamed.
+
+Searches no longer warn that content may be missing because of an unknown
+`session_asset` table. OpenCode builds that table from the messages the plugin
+already reads.
+
+Searching for a very common name or quoted phrase, such as `JSON`, no longer
+holds up OpenCode while the index ranks every match, which took a second or more
+on a large store.
+
+A deep sweep that left about a thousand sessions or more returned an error
+instead of its results, because its `nextCursor` alone was larger than a response
+may be. The cursor now names up to 200 of the sessions left and a warning counts
+the others.
+
+`title` now applies to deep sweeps and to the sessions the index adds to a
+search. Both used to ignore it.
+
+A `sessionLimit` above `drillSessions` (12 by default) has never opened more
+sessions than that. The response now says so when it matters.
+
 ## 3.1.3
 
 Upgrading needs no migration, since the store stays at schema 5.

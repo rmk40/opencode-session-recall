@@ -12,6 +12,7 @@ import {
   indexingWarning,
 } from "./types.js";
 import { retryOnBusy, type Card } from "./store.js";
+import { callerProject } from "./project.js";
 import { isSummarizerTitle } from "./extract.js";
 import { unavailableHistoryError, type HistorySource } from "./history/source.js";
 import type { HistorySession } from "./history/model.js";
@@ -120,13 +121,22 @@ function normalizeDir(value: string | undefined): string | undefined {
   return normalized || "/";
 }
 
-/** Project-scope membership for the card path: a card's directory is the caller's
- *  directory or a descendant of it. With no caller directory, nothing is scoped
+/** What project scope covers: the caller's folder, and the opencode project of
+ *  its session when it has one (see {@link callerProject}). */
+type ProjectScope = { directory: string | undefined; projectID: string | undefined };
+
+/** Project-scope membership where the host does not filter by project itself:
+ *  the session is in the caller's opencode project, or its directory is the
+ *  caller's or a descendant of it. With no caller directory, nothing is scoped
  *  out (best-effort, matching the list call's lenient project scoping). */
-function sameProject(cardDir: string, callerDir: string | undefined): boolean {
-  if (!callerDir) return true;
-  const dir = normalizeDir(cardDir);
-  return dir === callerDir || (dir != null && dir.startsWith(`${callerDir}/`));
+function sameProject(
+  session: { directory: string; projectID: string },
+  caller: ProjectScope,
+): boolean {
+  if (!caller.directory) return true;
+  if (caller.projectID !== undefined && session.projectID === caller.projectID) return true;
+  const dir = normalizeDir(session.directory);
+  return dir === caller.directory || (dir != null && dir.startsWith(`${caller.directory}/`));
 }
 
 export function sessions(
@@ -329,6 +339,20 @@ export function sessions(
         }
       }
 
+      const currentSessionID = optionalString(ctx.sessionID);
+      /** What project scope covers, read only where the host has not applied
+       *  it already. */
+      const callerScope = async (): Promise<ProjectScope> => ({
+        directory: normalizeDir(optionalString(ctx.directory)),
+        projectID: await callerProject(
+          source,
+          currentSessionID,
+          currentSessionID ? cardById?.get(currentSessionID) : undefined,
+        ),
+      });
+      const cardInProject = (card: Card, caller: ProjectScope): boolean =>
+        sameProject({ directory: card.directory, projectID: card.projectId }, caller);
+
       const hasTimeFilter = since != null || until != null;
       const passesTime = (updated: number): boolean => {
         if (since != null && updated < since) return false;
@@ -383,7 +407,6 @@ export function sessions(
         if (source.unavailable !== undefined) {
           const unavailable = unavailableHistoryError(source.unavailable);
           if (!allCards || allCards.length === 0) return writeError(unavailable);
-          const currentSessionID = optionalString(ctx.sessionID);
           const resolvedParent =
             parentID && parentID.toLowerCase() === "current" ? currentSessionID : parentID;
           if (parentID && !resolvedParent) {
@@ -392,15 +415,15 @@ export function sessions(
             );
           }
           const searchLower = search?.toLowerCase();
-          const callerDir = normalizeDir(optionalString(ctx.directory));
+          const caller = await callerScope();
           const inScope = (card: Card): boolean => {
             if (resolvedParent) {
               if (card.parentId !== resolvedParent) return false;
               return global || resolvedParent === currentSessionID
                 ? true
-                : sameProject(card.directory, callerDir);
+                : cardInProject(card, caller);
             }
-            return scope === "global" ? true : sameProject(card.directory, callerDir);
+            return scope === "global" ? true : cardInProject(card, caller);
           };
           const selected = allCards
             .filter(
@@ -429,7 +452,6 @@ export function sessions(
         // Recovers subagent sessions (cancelled or in-flight) that the card
         // index has not caught up to. Ignores `scope`; direct children only.
         if (parentID) {
-          const currentSessionID = optionalString(ctx.sessionID);
           // Case-insensitive sugar; no collision risk (real IDs are ses_*-prefixed).
           const resolvedParent = parentID.toLowerCase() === "current" ? currentSessionID : parentID;
           if (!resolvedParent) {
@@ -440,12 +462,12 @@ export function sessions(
           const result = await listAllChildren(source, resolvedParent);
           if (!result.ok) return writeError(`Failed to list children: ${result.error}`);
           const searchLower = search?.toLowerCase();
-          const callerDir = normalizeDir(optionalString(ctx.directory));
           // `global: false` withholds children in foreign projects — but only
           // for explicit foreign parents. The caller's own children are exempt:
           // this session spawned them (possibly in other worktrees), so the
           // don't-leak-other-projects rationale cannot apply.
-          const scopeExempt = global || resolvedParent === currentSessionID;
+          const caller =
+            global || resolvedParent === currentSessionID ? undefined : await callerScope();
           let withheld = 0;
           // Defensive: a divergent server payload (non-array data without an
           // error) arrives as an empty child list, not a raw TypeError.
@@ -458,7 +480,7 @@ export function sessions(
               if (isSummarizerTitle(row.title)) return false;
               if (searchLower && !row.title.toLowerCase().includes(searchLower)) return false;
               if (!passesTime(row.time.updated)) return false;
-              if (!scopeExempt && !sameProject(row.directory, callerDir)) {
+              if (caller && !sameProject(row, caller)) {
                 withheld++;
                 return false;
               }
@@ -513,9 +535,8 @@ export function sessions(
         let staleFallback = false;
         if (allCards && hasTimeFilter) {
           const searchLower = search?.toLowerCase();
-          const callerDir = normalizeDir(optionalString(ctx.directory));
-          const inScope = (card: Card): boolean =>
-            scope === "global" ? true : sameProject(card.directory, callerDir);
+          const caller = scope === "global" ? undefined : await callerScope();
+          const inScope = (card: Card): boolean => !caller || cardInProject(card, caller);
           const selected = allCards
             .filter(
               (card) =>

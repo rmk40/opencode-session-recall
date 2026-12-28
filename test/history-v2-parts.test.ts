@@ -1951,6 +1951,7 @@ describe("v2 schema check", () => {
       "session",
       "session_share",
       "session_inbox",
+      "session_asset",
       "session_search",
       "session_search_fts",
       "session_search_fts_data",

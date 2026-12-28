@@ -70,6 +70,13 @@ export type MessagePage = {
   counts?: HistoryReadCounts;
 };
 
+/**
+ * The page cursors at one message. `older` is a `messagePage` `before` cursor
+ * whose page starts at the message itself; `newer` is a `messagePageAscending`
+ * `after` cursor whose page starts at the next newer message.
+ */
+export type MessageCursors = { older: string; newer: string };
+
 export type SessionScope = "project" | "global";
 
 /** Whether a listing returns archived sessions. */
@@ -294,11 +301,14 @@ export interface HistorySource {
    * `until` (ms epoch) starts: a {@link messagePage} `before` cursor whose
    * page starts at the highest-ordered message created at or before
    * `until`, so no such message is above it even where creation times are
-   * out of row order. The value is undefined when the walk starts at the
-   * session's first page as any other does: no message is above that one,
-   * or finding it would take more reading than the source allows. It is
-   * null when the session has no message created at or before `until`. v1
-   * cannot seek and answers `unsupported`.
+   * out of row order. When finding that one would take more reading than the
+   * source allows, the page starts at the highest-ordered of the messages
+   * the source did read, which include the newest ones created at or before
+   * `until`: only a message out of time order with all of those can be above
+   * it. The value is undefined when the walk starts at the session's first
+   * page as any other does, because no message is above that one. It is null
+   * when the session has no message created at or before `until`. v1 cannot
+   * seek and answers `unsupported`.
    */
   seekPage?(o: { sessionID: string; until: number }): Promise<Lookup<string | null | undefined>>;
   /**
@@ -307,16 +317,27 @@ export interface HistorySource {
    * {@link HistoryMessage} `info.seq` of a message created inside it. A walk
    * that has read a message with that seq or a lower one has read every
    * message inside the window below where it started, whatever order their
-   * creation times are in. Null when no message was created inside the
-   * window; undefined when finding it would take more reading than the
-   * source allows, so the walk cannot stop at the lower bound. Only a host
-   * whose messages carry `seq` has it; v1 answers `unsupported`.
+   * creation times are in. When finding that one would take more reading
+   * than the source allows, it is the lowest `info.seq` the source did read,
+   * the window's oldest messages among them: only a message out of time
+   * order with all of those can be below it. Null when no message was
+   * created inside the window; undefined when the source has no floor to
+   * give, so the walk cannot stop at the lower bound. Only a host whose
+   * messages carry `seq` has it; v1 answers `unsupported`.
    */
   seqFloor?(o: {
     sessionID: string;
     after: number;
     before?: number;
   }): Promise<Lookup<number | null | undefined>>;
+  /**
+   * Where pages around one message start, without reading any page (see
+   * {@link MessageCursors}). A message that pages leave out is `not-found`,
+   * as it is for {@link getMessage}. `unsupported` when no cursor can name
+   * the message's position; a caller then walks from the session's end.
+   * Unset on a host whose cursors come only from its own pages (v1).
+   */
+  cursorsAt?(o: { sessionID: string; messageID: string }): Promise<Lookup<MessageCursors>>;
   /**
    * One message. `partOrdinal` continues a message a read cut short (its
    * `partial.nextOrdinal`): the result holds the part rows from that ordinal
@@ -398,12 +419,13 @@ export function createUnavailableSource(
     getSession: async () => ({ ok: false, reason: "error", error }),
     listChildren: async () => ({ ok: false, error }),
     messagePage: reject,
-    // A v2 source pages oldest first, seeks and finds floors too, so its
-    // reads report the outage rather than a missing capability.
+    // A v2 source pages oldest first, seeks, finds floors and gives cursors
+    // too, so its reads report the outage rather than a missing capability.
     ...(kind === "v2-sqlite" && {
       messagePageAscending: reject,
       seekPage: async () => ({ ok: false as const, reason: "error" as const, error }),
       seqFloor: async () => ({ ok: false as const, reason: "error" as const, error }),
+      cursorsAt: async () => ({ ok: false as const, reason: "error" as const, error }),
     }),
     getMessage: async () => ({ ok: false, reason: "error", error }),
   };

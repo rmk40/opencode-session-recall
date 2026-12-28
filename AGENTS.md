@@ -237,7 +237,7 @@ wrong path. The live tool output is ground truth; the transcript is not.
 ## Relevance is gated — don't change ranking blind
 
 `test/eval/` is a labeled relevance harness wired into `npm run check`.
-`baseline.json` locks MRR/recall@5 = 1.0 over 20 rank-scored cases. On top of
+`baseline.json` locks MRR/recall@5 = 1.0 over 22 rank-scored cases. On top of
 those, `relevance.test.ts` adds two behavioral assertions: an output-only needle
 that must be an honest miss without `deep` and a hit with a scoped deep sweep,
 and a virgin degraded-mode query that must return metadata-quality results with
@@ -1075,13 +1075,19 @@ message's time.**
   index 1,000 at a time (`SCAN_PAGE`) and range reads over at most 2,000 seqs
   each (`SCAN_RANGE`) walk seq down from the session's newest row, in turn.
   Whichever finishes first is exact, so a seek costs about the shorter of the
-  history before the bound and the history after it. Past 40,000 rows
-  (`SCAN_ROWS_MAX`) the walk starts at the newest page instead.
+  history before the bound and the history after it. Once the rows paged and
+  the seqs covered add up to 40,000 (`SCAN_ROWS_MAX`), the highest seq found so
+  far answers. Seqs are sparse, so that is usually far fewer rows. The answer is
+  the highest of at least the 1,000 newest rows at or before the bound, so only
+  a row out of time order with all of those could lie above it. **Never start
+  such a walk at the newest page instead.** In a session with tens of thousands
+  of messages it runs out of budget before it reaches the window.
 - Past the lower bound, a walk ends only once it has met an older message and
   read one whose `info.seq` is at or below `HistorySource.seqFloor`, the lowest
   seq of a row created inside the window. On v2 one read pages the window's
   rows up the creation-time index 1,000 at a time and range reads walk seq up
-  from the oldest row, in turn, and whichever finishes first is exact. With
+  from the oldest row, in turn, and whichever finishes first is exact. At the
+  same bound the lowest seq found so far answers, for the same reason. With
   both bounds a walk asks for the floor before its first read. A null floor
   (nothing created inside the window) means the session is not read at all. A
   deep sweep counts it covered. Under a lower bound alone the card filters, the
@@ -1109,6 +1115,59 @@ message's time.**
 - The drill cache keys pages by cursor, which no window changes, and keeps seek
   and floor answers per bound. A slice's signature names its start and its
   window, so a build is reused only for the same window.
+
+## An exact search says what it left unread
+
+An agent reads an empty `literal` or `regex` result as proof that something
+never happened. So when such a search returns fewer results than asked for and
+left history unread, the output carries `incomplete` (`incompleteSearch` in
+`search.ts`), ahead of `coverage`, with what was read and the arguments that read
+on.
+
+- Anything new that can leave text unread must reach it, such as a new
+  `DrillStop` or another cap on the sessions opened. It counts a session as
+  opened by the drill's stats, since a budget can end the drill before it gets
+  to one it selected.
+- Text that was read but not tested goes into a warning instead, which a deep
+  sweep gets as well (`untestedWarnings`). That is the rest of a message too
+  large to read whole and whatever a pattern was too slow to test.
+- It stays off smart and fuzzy searches and off full result pages. **Never let
+  the index silence it.** Finding no row does not prove that none holds the text,
+  so an open search that came back short always says how many sessions it opened.
+- Its `example`, merged into the same call, has to work. A deep sweep needs the
+  scope the deep gate asks for and an output that fits. `MAX_CURSOR_TARGETS`
+  keeps `nextCursor` from filling the output budget on its own. When the example
+  covers less than the search did, its `action` says what it covers.
+- An exact search of named sessions sets `DrillInput.readOn`, which turns the
+  anchor stop off. An open one keeps the stop, since it opens sessions it only
+  guesses at.
+
+The slim index says where to look first (`Store.exactSearchPausing`). For named
+sessions it tests their indexed rows until enough match, a few milliseconds for
+a session at the row cap. Across sessions it asks FTS5 for candidates and tests
+their stored text. The drill fetches those messages before it walks
+(`DrillInput.hitsFirst`).
+
+A text is asked for in both columns, because each misses what the other finds.
+`raw` folds case and splits no name, so `github` finds `GitHub` there, but a
+file name inside a longer path is no word of its own. `norm` splits names at
+separators and case changes, so it finds that file name and holds `GitHub` as
+two words.
+
+Three costs of FTS5 on a large index shaped the lookup, measured on 4 million
+rows.
+
+- A prefix term merges the rows of every word it begins before it returns the
+  first one. That took most of a second for one or two letters, so only a word
+  of 4 letters or more that is not common itself is matched by its beginning. A
+  path never is, since a folder such as `/Users/me` begins every path below it.
+- A phrase walks its words' rows together, so its rarest word bounds the cost.
+  One made only of very common words is not looked up. A rowid range does not
+  bound a MATCH either, since FTS5 goes on to the next match before it checks
+  the range.
+- `bm25()` reads every matching row, about 2 µs each from the page cache and far
+  more from the disk. `ftsSearch` counts matches first and takes the newest rows
+  unranked past its budget, for strong anchors as well as plain words.
 
 ## Embedding representation changes MUST ride a schema bump
 
@@ -1405,7 +1464,8 @@ RECALL_PERF=1 npx vitest run test/perf.test.ts test/perf-v2.test.ts --reporter=v
 - Tier-1 card rank p95 under 50 ms over 20 queries on about 4,700 cards.
 - Single-session distill plus replace p50 under 150 ms, with the suppressed
   replace of the same sessions p50 under 50 ms.
-- `ftsSearch` over about 50,000 slim-index rows under 100 ms.
+- `ftsSearch` and exact-text lookups over about 50,000 slim-index rows under
+  100 ms, for rare text and for text most rows hold.
 - A drilled smart query end to end under 1.5 s on a store of about 100 sessions.
 - Heap under 150 MB after those runs.
 - On a 12,000-card store with realistic inventories (`perfCorpus` in

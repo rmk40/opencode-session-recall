@@ -1,21 +1,25 @@
 import { errmsg } from "./types.js";
 import { compareMessages, type HistoryMessage } from "./history/model.js";
-import type { HistorySource } from "./history/source.js";
+import type { HistorySource, MessagePage } from "./history/source.js";
 
 /**
  * Bounded message-window fetch.
  *
  * The incident path was an unpaginated `session.messages({ sessionID })` that
  * pulled a whole (possibly 77MB) session into memory. Context around a hit is
- * instead assembled from bounded newest-first pages: we page with an explicit
- * `limit` and the `X-Next-Cursor` `before` cursor, stop once the target message
- * plus its requested older/newer neighbors are covered, and hard-cap the fetch
- * so a target that lives deep in a giant session costs a bounded number of pages
- * (returning partial context with `hasMore*` flags) rather than the whole thing.
+ * instead assembled from bounded pages, always with an explicit `limit` and
+ * under a hard cap on the messages fetched.
  *
- * Newest-first is the SDK's native page order, so every message NEWER than the
- * target is fetched before the target is reached; the `before` (older) side is
- * what paging extends toward, bounded by `after`-count and the page cap.
+ * A source that can name a message's position (`HistorySource.cursorsAt`, v2)
+ * is read outward from the target, so the cost does not depend on where in the
+ * session it lies.
+ *
+ * Any other source (v1) is walked newest-first, the SDK's native page order,
+ * through the `X-Next-Cursor` `before` cursor. Every message NEWER than the
+ * target is then fetched before the target is reached; the `before` (older)
+ * side is what paging extends toward. The walk stops once the target plus its
+ * requested neighbors are covered, and the cap ends it for a target that lives
+ * deep in a giant session, which is then reported as missing.
  */
 
 /** Wrap an SDK call, e.g. through the shared fetch gate. Defaults to a direct
@@ -31,9 +35,14 @@ export type MessageWindow = {
   centerIndex: number;
   hasMoreBefore: boolean;
   hasMoreAfter: boolean;
-  /** Total messages fetched (0 distinguishes an empty/no-data session from a
-   *  target that was simply not located within the fetched window). */
+  /** Total messages fetched. */
   fetched: number;
+  /** Set when a walk read the whole session and it held no message, which
+   *  tells a session without data from a target that was not in it. */
+  emptySession?: true;
+  /** Why the target is absent, as text to show. Set whenever `centerIndex` is
+   *  -1 and there is no {@link MessageWindow.loadError}. */
+  missing?: string;
   /** Present when a page fetch failed. */
   loadError?: string;
 };
@@ -52,16 +61,124 @@ export type MessageWindowOptions = {
   maxMessages: number;
 };
 
+/** A source that can start a page at any message. */
+type PositionedSource = HistorySource &
+  Required<Pick<HistorySource, "cursorsAt" | "messagePageAscending">>;
+
+function isPositioned(source: HistorySource): source is PositionedSource {
+  return source.cursorsAt !== undefined && source.messagePageAscending !== undefined;
+}
+
 /**
- * Fetch a bounded window of messages around `messageID`. Pages newest-first via
- * {@link HistorySource.messagePage} (always with a `limit`) until the target plus
- * `before` older neighbors are covered, the session ends, or the message cap is
- * reached — never an unbounded fetch.
+ * Fetch a bounded window of messages around `messageID`, always in pages with a
+ * `limit` and never more than `maxMessages` messages: outward from the target
+ * where the source can name its position, otherwise newest-first from the
+ * session's end until the target plus `before` older neighbors are covered, the
+ * session ends, or the cap is reached.
  */
 export async function fetchMessageWindow(
   source: HistorySource,
   opts: MessageWindowOptions,
   run: FetchRunner = directRunner,
+): Promise<MessageWindow> {
+  const direct = isPositioned(source) ? await fetchAround(source, opts, run) : undefined;
+  return direct ?? walkToMessage(source, opts, run);
+}
+
+function absent(why: { missing: string } | { loadError: string }, fetched = 0): MessageWindow {
+  return {
+    messages: [],
+    centerIndex: -1,
+    hasMoreBefore: false,
+    hasMoreAfter: false,
+    fetched,
+    ...why,
+  };
+}
+
+/** Read outward from the target; undefined when the source has no cursor for
+ *  its position. */
+async function fetchAround(
+  source: PositionedSource,
+  opts: MessageWindowOptions,
+  run: FetchRunner,
+): Promise<MessageWindow | undefined> {
+  const { sessionID, messageID } = opts;
+  let at;
+  try {
+    at = await run(() => source.cursorsAt({ sessionID, messageID }));
+  } catch (error) {
+    return absent({ loadError: errmsg(error) });
+  }
+  if (!at.ok) {
+    if (at.reason === "unsupported") return undefined;
+    if (at.reason !== "not-found") return absent({ loadError: at.error });
+    return absent({ missing: at.error ?? `Message not found: ${messageID}` });
+  }
+
+  // One message of the cap is kept for the newer side, whose read is what
+  // tells whether a newer message exists.
+  const olderCap = Math.max(1, opts.maxMessages - 1);
+  const older = await readSide(
+    (limit, before) => run(() => source.messagePage({ sessionID, limit, before })),
+    at.value.older,
+    Math.min(opts.before + 1, olderCap),
+    opts.pageMessages,
+  );
+  // The message can go away between the two reads.
+  if (older.items[0]?.info.id !== messageID) {
+    const why =
+      older.loadError !== undefined
+        ? { loadError: older.loadError }
+        : { missing: `Message not found: ${messageID}` };
+    return absent(why, older.items.length);
+  }
+  const newer = await readSide(
+    (limit, after) => run(() => source.messagePageAscending({ sessionID, limit, after })),
+    at.value.newer,
+    Math.min(Math.max(1, opts.after), opts.maxMessages - older.items.length),
+    opts.pageMessages,
+  );
+
+  const newerItems = newer.items.slice(0, opts.after);
+  const loadError = older.loadError ?? newer.loadError;
+  return {
+    messages: [...older.items.reverse(), ...newerItems],
+    centerIndex: older.items.length - 1,
+    hasMoreBefore: older.more,
+    hasMoreAfter: newer.more || newer.items.length > newerItems.length,
+    fetched: older.items.length + newer.items.length,
+    ...(loadError !== undefined ? { loadError } : {}),
+  };
+}
+
+/** Up to `want` messages from `start` on, one page unless a page comes back
+ *  short of its limit with more to read. `more` is whether messages lie past
+ *  the last one read. */
+async function readSide(
+  page: (limit: number, cursor: string) => Promise<MessagePage>,
+  start: string,
+  want: number,
+  pageMessages: number,
+): Promise<{ items: HistoryMessage[]; more: boolean; loadError?: string }> {
+  const items: HistoryMessage[] = [];
+  let cursor: string | null = start;
+  while (cursor !== null && items.length < want) {
+    try {
+      const read: MessagePage = await page(Math.min(pageMessages, want - items.length), cursor);
+      items.push(...read.items);
+      cursor = read.nextCursor;
+    } catch (error) {
+      return { items, more: true, loadError: errmsg(error) };
+    }
+  }
+  return { items, more: cursor !== null };
+}
+
+async function walkToMessage(
+  source: HistorySource,
+  opts: MessageWindowOptions,
+  run: FetchRunner,
 ): Promise<MessageWindow> {
   const collected: HistoryMessage[] = []; // newest-first accumulation
   const seen = new Set<string>();
@@ -106,13 +223,17 @@ export async function fetchMessageWindow(
   const chrono = [...collected].sort(compareMessages);
   const centerIndex = chrono.findIndex((m) => m.info.id === opts.messageID);
   if (centerIndex === -1) {
+    const missing = reachedEnd
+      ? `Message not found: ${opts.messageID}`
+      : `Message ${opts.messageID} is not among the newest ${collected.length} messages of the session, which is as far back as this read goes on this host; recall_get can still open the message by its id`;
     return {
       messages: [],
       centerIndex: -1,
       hasMoreBefore: !reachedEnd,
       hasMoreAfter: false,
       fetched: collected.length,
-      ...(loadError !== undefined ? { loadError } : {}),
+      ...(reachedEnd && collected.length === 0 ? { emptySession: true as const } : {}),
+      ...(loadError !== undefined ? { loadError } : { missing }),
     };
   }
 
