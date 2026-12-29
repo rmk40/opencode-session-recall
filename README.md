@@ -66,7 +66,7 @@ recall({ query: "rate limiting", scope: "global", match: "smart", group: "sessio
 
 ## Install
 
-The same package works on both OpenCode generations.
+The same package works on both OpenCode generations. Once it is loaded, the agent picks up the tools and calls them on its own.
 
 ### OpenCode v1
 
@@ -90,6 +90,8 @@ Options go in a `[name, options]` pair. This one turns off cross-project search.
 }
 ```
 
+Restart every OpenCode process after installing or upgrading, because a running process keeps the plugin version it loaded.
+
 ### OpenCode v2
 
 ```bash
@@ -106,7 +108,7 @@ Or list it under `plugins`, with options in an object.
 
 v2 also reads the v1 `plugin` form above, so an existing config keeps working.
 
-The agent picks up the tools in its next session and calls them on its own. Restart every OpenCode process after installing or upgrading, because a running process keeps the plugin version it loaded. On v2 that includes the background service (`opencode service restart`).
+v2 needs no restart to load a new version. With the package written as above, you stay on the installed version until you run `opencode plugin update opencode-session-recall`. If you write it as `opencode-session-recall@latest`, OpenCode 2.4 and later checks for new releases about once a day and loads them by itself.
 
 ## Getting the agent to use it
 

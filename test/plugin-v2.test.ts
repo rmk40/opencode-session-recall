@@ -14,7 +14,7 @@ import { NUDGE_BASE_TEXT, NUDGE_SENTINEL, NUDGE_TEXT } from "../src/hooks/system
 import { unavailableHistoryError } from "../src/history/source.js";
 import { STARTING_REASON } from "../src/host/v2-tools.js";
 import { DETACH_WAIT_MS } from "../src/host/runtime.js";
-import { TOOLS } from "../src/types.js";
+import { TOOLS, UNLOADED_ERROR } from "../src/types.js";
 import { registry, REGISTRY_KEY } from "../src/host/registry.js";
 import { resetRuntimeRegistryForTests } from "../src/host/runtime.js";
 import type { V2Runtime } from "../src/host/v2-runtime.js";
@@ -540,18 +540,29 @@ describe("v2 tools and hooks", () => {
     );
   });
 
-  it("is inert after cleanup: tools report disposal and hooks do nothing", async () => {
+  it("is inert after cleanup: tools ask to be called again and hooks do nothing", async () => {
     const h = host();
     const cleanup = await setup(h);
     await runtimeOf(h);
     await cleanup();
-    expect(await call(h, "recall_sessions", {})).toEqual({
-      ok: false,
-      error: "opencode-session-recall: plugin has been disposed",
-    });
+    const out = await call(h, "recall_sessions", {});
+    expect(out).toEqual({ ok: false, error: UNLOADED_ERROR });
+    expect(out.error).toMatch(/unloaded before this call ran.*call the tool again/);
     const event = await h.runContext({ sessionID: "ses_child" });
     expect(event.system).toEqual([]);
     expect(Object.keys(event.tools)).toHaveLength(5);
+  });
+
+  it("asks for the call again when the cleanup comes while it waits for the runtime", async () => {
+    const h = host();
+    const cleanup = await setup(h);
+    const instance = instanceOf(h.ctx);
+    if (!instance) throw new Error("no instance");
+    vi.spyOn(instance.attachment, "ready").mockImplementation(async () => {
+      await cleanup();
+      return undefined;
+    });
+    expect(await call(h, "recall_sessions", {})).toEqual({ ok: false, error: UNLOADED_ERROR });
   });
 
   it("bounds cleanup when the runtime's dispose hangs", async () => {

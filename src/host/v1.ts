@@ -35,7 +35,7 @@ import { createSummarizer, type Summarizer } from "../summarize.js";
 import { parseOptions } from "../options.js";
 import { consoleSink, createLogger } from "../log.js";
 import { registry } from "./registry.js";
-import { TOOLS, errmsg, settleWithin, type ErrorOutput } from "../types.js";
+import { TOOLS, UNLOADED_ERROR, errmsg, settleWithin, type ErrorOutput } from "../types.js";
 import { boundResult } from "../output.js";
 import { yieldInBackground } from "../yield.js";
 
@@ -346,10 +346,7 @@ export const server: Plugin = async (ctx, options) => {
       if (disposed) {
         // Match every other failure in this codebase: a JSON error output, not
         // a rejection.
-        const err: ErrorOutput = {
-          ok: false,
-          error: "opencode-session-recall: plugin has been disposed",
-        };
+        const err: ErrorOutput = { ok: false, error: UNLOADED_ERROR };
         return Promise.resolve(JSON.stringify(err));
       }
       return track(definition.execute(args, context)).then(bounded, rejected);

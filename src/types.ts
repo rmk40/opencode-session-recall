@@ -729,6 +729,12 @@ export type ErrorOutput = {
   error: string;
 };
 
+/** The error of a call that reaches the plugin once OpenCode has unloaded it,
+ *  most often to reload it. A step that began before still holds the old
+ *  tools. The next one gets those OpenCode has by then. */
+export const UNLOADED_ERROR =
+  "opencode-session-recall was unloaded before this call ran, usually because OpenCode reloaded it; call the tool again";
+
 export function errmsg(e: unknown): string {
   if (e instanceof Error) return e.message;
   if (typeof e === "string") return e;
