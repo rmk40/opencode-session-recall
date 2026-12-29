@@ -88,11 +88,15 @@ import `bun:*` or `node:*` directly.
   the shim, which is not in `files`.
 - **Source changes do nothing until you rebuild `dist/`** (`npm run compile`, or
   `npx tsup ... --format esm` for a quick JS-only rebuild during debugging).
-- A **running** opencode process has already loaded the old `dist/`. After
+- A **running** v1 process has already loaded the old `dist/`. After
   rebuilding you must **restart the session** (or relaunch) for it to pick up
   changes. Live testing loop: edit → rebuild dist → restart the tuistory session
-  → reproduce. On v2 the plugin runs inside the background service, so restart
-  that (`opencode service restart`), not only the TUI.
+  → reproduce.
+- **v2 reloads the plugin while it runs**, after an npm update and when a file
+  that a local checkout's `server.js` imports changes, a rebuilt `dist/` included.
+  The `loading plugin` lines in opencode's log name the file each location loaded.
+  A step that began before the reload still holds the old tools. Its calls get
+  `UNLOADED_ERROR`, which asks the agent to call the tool again.
 - Logging differs per host. v1 logs `[recall] ...` lines with `console.log`,
   and few of them: option warnings, a store refusal, summarizer failures and
   dispose deferrals. The v1 distiller gets no `log`, so lease and cold-pass

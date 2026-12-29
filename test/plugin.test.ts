@@ -4,7 +4,7 @@ import type { Hooks, PluginInput, ToolDefinition } from "../src/host/opencode-v1
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DISCOVERY_LIMIT, TOOLS } from "../src/types.js";
+import { DISCOVERY_LIMIT, TOOLS, UNLOADED_ERROR } from "../src/types.js";
 import { LITE_REFRESH_WINDOW_MS } from "../src/lite-refresh.js";
 import { openSqlite } from "../src/sqlite.js";
 import { defaultStorePath, openStore } from "../src/store.js";
@@ -558,10 +558,7 @@ describe("plugin entry", () => {
     // Disposed-tool calls return the codebase's JSON error-output shape, not a
     // rejection (every other failure path resolves `{ ok:false, error }`).
     const out = await mustTool(hooks.tool?.recall_sessions).execute({}, {} as never);
-    expect(JSON.parse(out as string)).toEqual({
-      ok: false,
-      error: "opencode-session-recall: plugin has been disposed",
-    });
+    expect(JSON.parse(out as string)).toEqual({ ok: false, error: UNLOADED_ERROR });
     expect(sqliteLifecycle.closes).toBe(1);
     expect(sqliteLifecycle.postCloseCalls).toBe(0);
   });

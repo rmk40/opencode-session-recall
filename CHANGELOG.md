@@ -4,6 +4,15 @@ All notable changes to this project are documented here. This project follows
 [Conventional Commits](https://www.conventionalcommits.org/) and
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+A tool call that OpenCode sends while it reloads the plugin, for example after an
+update, now asks the agent to call the tool again. It used to fail with "plugin
+has been disposed", which reads as if recall were gone.
+
+The README no longer asks for a restart after upgrading on opencode v2, which
+loads a new version while it runs, and says how to follow new releases there.
+
 ## 3.2.0
 
 Upgrading needs no migration, since the store stays at schema 5.

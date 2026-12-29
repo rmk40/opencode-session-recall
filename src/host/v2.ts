@@ -8,7 +8,7 @@ import type {
 } from "./opencode-v2-types.js";
 import { createFileSink, createLogger, type FileSink, type Logger } from "../log.js";
 import { parseOptions, type ResolvedOptions } from "../options.js";
-import { errmsg, settleWithin, TOOLS, type ErrorOutput } from "../types.js";
+import { errmsg, settleWithin, TOOLS, UNLOADED_ERROR, type ErrorOutput } from "../types.js";
 import { boundResult } from "../output.js";
 import { NUDGE_BASE_TEXT, NUDGE_SENTINEL } from "../hooks/system-nudge.js";
 import { v2ToolContext } from "./tool-io.js";
@@ -365,14 +365,12 @@ async function wire(
     context: V2ToolContext,
   ): Promise<V2ToolResult> => {
     try {
-      if (instance.disposed)
-        return errorContent("opencode-session-recall: plugin has been disposed");
+      if (instance.disposed) return errorContent(UNLOADED_ERROR);
       if (parsed.primary && (await isChild(context.sessionID)) === true) {
         return errorContent(PRIMARY_ONLY_ERROR);
       }
       const runtime = await attachment.ready(TOOL_READY_WAIT_MS);
-      if (instance.disposed)
-        return errorContent("opencode-session-recall: plugin has been disposed");
+      if (instance.disposed) return errorContent(UNLOADED_ERROR);
       const toolContext = v2ToolContext(context, ctx.location);
       // The host validated `input` against the zod schema; the tools still
       // coerce defensively (ctx.tool.list() callers bypass validation).
